@@ -43,7 +43,7 @@ class PanSouIndexer(_PluginBase):
     # 插件图标
     plugin_icon = "spider.png"
     # 插件版本
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     # 插件作者
     plugin_author = "Anniversor"
     # 作者主页
@@ -220,19 +220,19 @@ class PanSouIndexer(_PluginBase):
         搜索函数:同步链(订阅搜索等)在同一线程里直接调用,异步链由协程入口 async_search_torrents 先取回。
         与宿主一致:本次未指定站点时用系统"搜索站点"设置,两者都为空表示全部站点。
         """
-        if not selected:
+        if selected is None:
             selected = self.__caller_sites()
-        if not selected:
+        if selected is None:
             selected = self.__indexer_sites()
-        if not selected:
-            return True
+            if not selected:
+                return True
         try:
             return int(site_id) in {int(s) for s in selected}
         except (TypeError, ValueError):
             return True
 
     def __caller_sites(self) -> Optional[list]:
-        """沿调用栈找搜索链函数的 sites 参数;找不到(线程池里、上游改名)返回 None"""
+        """从分页来源或旧搜索入口获取本轮允许的站点，None 表示上下文未知。"""
         selected = None
         frame = sys._getframe(1)
         try:
@@ -240,6 +240,12 @@ class PanSouIndexer(_PluginBase):
                 if frame is None:
                     break
                 code = frame.f_code
+                if (code.co_qualname == "SearchSources.fetch"
+                        and frame.f_globals.get("__name__") == "app.chain.search.scan"):
+                    # V3 paging builds the allowed indexers before dispatching one common plugin source.
+                    indexers = getattr(frame.f_locals.get("self"), "sites", None)
+                    if isinstance(indexers, dict):
+                        return list(indexers)  # An empty intersection is an explicit deny, not a fallback.
                 if code.co_name in self._SEARCH_FRAMES and "sites" in code.co_varnames:
                     selected = frame.f_locals.get("sites")
                     break
