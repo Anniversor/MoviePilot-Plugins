@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 import requests
 from apscheduler.triggers.cron import CronTrigger
+from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 from urllib3.util import Timeout
 
@@ -57,6 +58,99 @@ _SOLVER_RESOLVE_RESERVE_SECONDS = 20
 _SOLVER_RESOLVE_LIMIT = 4
 _SOLVER_MAGNET_ATTEMPT_SECONDS = 22
 _SOLVER_NEXT_MAGNET_RESERVE_SECONDS = 5
+_CLEARANCE_RETRY_SECONDS = 1800
+# Site limit seen per address: ~7 pages at once, then ~1 page/s; exceeding it blocks the address for ~60 s.
+_CLEARANCE_BURST = 5
+_CLEARANCE_RATE = 0.8
+_CLEARANCE_SPACING_SECONDS = 0.25
+_CLEARANCE_COOLDOWN_SECONDS = 60
+_CLEARANCE_SOLVE_COST = 3
+_CLEARANCE_FAILURE_LIMIT = 3
+# A plain read given less time than this proves nothing about the path when it times out.
+_CLEARANCE_VERDICT_SECONDS = 5
+# With a working clearance a search stops asking for more magnets after this long, once it has something to show.
+_CLEARANCE_RESOLVE_SECONDS = 8
+
+
+class _Throttled(requests.RequestException):
+    """No room for this request before its deadline; says nothing about the clearance."""
+
+
+class _Pacer:
+    """Token bucket that keeps clearance reads under the site's rate limit."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tokens = float(_CLEARANCE_BURST)
+        self._filled_at = time.monotonic()
+        self._next_start = 0.0
+        self._blocked_until = 0.0
+
+    def _wait(self, now: float) -> Optional[float]:
+        # Seconds until one request may start; None while the site is blocking this address.
+        if now < self._blocked_until:
+            return None
+        self._tokens = min(_CLEARANCE_BURST, self._tokens + (now - self._filled_at) * _CLEARANCE_RATE)
+        self._filled_at = now
+        wait = max(0.0, (1 - self._tokens) / _CLEARANCE_RATE, self._next_start - now)
+        # A wait below the clock's resolution would never elapse.
+        return wait if wait > 1e-9 else 0.0
+
+    def acquire(self, deadline: Optional[float]) -> bool:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                wait = self._wait(now)
+                if wait == 0:
+                    self._tokens -= 1
+                    self._next_start = now + _CLEARANCE_SPACING_SECONDS
+                    return True
+            if wait is None or (deadline is not None and now + wait >= deadline):
+                return False
+            time.sleep(wait)
+
+    def ready_by(self, deadline: float) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            wait = self._wait(now)
+        return wait is not None and now + wait < deadline
+
+    def charge(self, cost: float) -> None:
+        with self._lock:
+            self._wait(time.monotonic())
+            self._tokens -= cost
+
+    def penalize(self) -> None:
+        with self._lock:
+            self._blocked_until = time.monotonic() + _CLEARANCE_COOLDOWN_SECONDS
+
+
+_PACER = _Pacer()
+
+
+class _Clearance:
+    """What the solver's browser was granted for one origin; kept in memory only."""
+    __slots__ = ("origin", "agent", "cookies", "proven", "failures")
+
+    def __init__(self, origin, agent: str, cookies: Dict[str, str]):
+        self.origin, self.agent, self.cookies = origin, agent, cookies
+        self.proven = False  # set once a plain request has been accepted with it
+        self.failures = 0  # consecutive plain requests that got no answer
+
+
+class _IPv4Adapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        # The solver's browser leaves through Docker's IPv4 NAT; its clearance is bound to that address.
+        kwargs["source_address"] = ("0.0.0.0", 0)
+        return super().init_poolmanager(*args, **kwargs)
+
+
+def _ipv4_get(url: str, headers: Dict[str, str], cookies: Dict[str, str], timeout: float):
+    with requests.Session() as session:
+        session.trust_env = False
+        session.mount("https://", _IPv4Adapter())
+        session.mount("http://", _IPv4Adapter())
+        return session.get(url, headers=headers, cookies=cookies, timeout=timeout, allow_redirects=False)
 
 
 class SeedHubIndexer(_PluginBase):
@@ -67,7 +161,7 @@ class SeedHubIndexer(_PluginBase):
     # 插件图标
     plugin_icon = "https://sidhub.cc/favicon.ico"
     # 插件版本
-    plugin_version = "1.3.2"
+    plugin_version = "1.4.0"
     # 插件作者
     plugin_author = "Anniversor"
     # 作者主页
@@ -117,6 +211,9 @@ class SeedHubIndexer(_PluginBase):
         self._cache_dirty = False
         self._cache_pending = False
         self._search_solver: ContextVar[Optional[Tuple[str, int]]] = ContextVar("seedhub_search_solver", default=None)
+        self._clearance: Optional[_Clearance] = None
+        self._clearance_blocked_until = 0.0
+        self._solve_gate = threading.Lock()
 
     def init_plugin(self, config: dict = None):
         if config:
@@ -476,21 +573,35 @@ class SeedHubIndexer(_PluginBase):
         中文关键词是 SeedHub 唯一有效索引,一次抖动不该让整轮搜索空手而归。
         """
         solver_url, _ = self.__solver_config()
+        origin = self.__origin(url)
         if solver_url:
             expected = self.__origin(self._domain)
-            if not expected or self.__origin(url) != expected:
+            if not expected or origin != expected:
                 return None
         res = None
         for attempt in range(retries + 1):
             if deadline is not None and time.monotonic() >= deadline:
                 return None
+            # Only ever the clearance issued for this very origin.
+            clearance = self.__usable_clearance(origin) if solver_url else None
             try:
-                res, final_url = self.__direct_get(url, deadline)
+                res, final_url = self.__direct_get(url, deadline, clearance)
+            except _Throttled:
+                return None
             except requests.RequestException:
                 res, final_url = None, url
+                if clearance is not None:
+                    clearance.failures += 1
+                    if not clearance.proven or clearance.failures >= _CLEARANCE_FAILURE_LIMIT:
+                        # The plain path does not work (any more): hand the page to the solver.
+                        return self.__refresh(url, deadline, clearance)
             if solver_url and res is not None and self.__challenge(res):
-                return self.__solve(final_url, deadline)
+                return self.__refresh(final_url, deadline, clearance)
+            if res is not None and clearance is not None:
+                clearance.failures = 0  # any answer means the path is alive
             if res is not None and res.status_code == 200:
+                if clearance is not None:
+                    clearance.proven = True
                 return res
             if attempt < retries:
                 if deadline is not None and deadline - time.monotonic() <= 2:
@@ -499,7 +610,47 @@ class SeedHubIndexer(_PluginBase):
                 time.sleep(2)
         return res
 
-    def __direct_get(self, url: str, deadline: Optional[float]):
+    def __usable_clearance(self, origin) -> Optional[_Clearance]:
+        clearance = self._clearance
+        if clearance is None or clearance.origin != origin or time.monotonic() < self._clearance_blocked_until:
+            return None
+        return clearance
+
+    def __refresh(self, url: str, deadline: Optional[float], stale: Optional[_Clearance]):
+        # One browser launch serves every request that met the same challenge.
+        wait = max(0, deadline - time.monotonic()) if deadline is not None else -1
+        if not self._solve_gate.acquire(timeout=wait):
+            return None
+        try:
+            current = self.__usable_clearance(self.__origin(url))
+            if current is not None and current is not stale:
+                try:
+                    res, url = self.__direct_get(url, deadline, current)
+                except requests.RequestException:
+                    return None
+                if res is None or not self.__challenge(res):
+                    if res is not None and res.status_code == 200:
+                        current.proven = True
+                    return res
+                stale = current
+            if stale is not None and self._clearance is stale:
+                self._clearance = None
+                if not stale.proven or stale.failures >= _CLEARANCE_FAILURE_LIMIT:
+                    # Not accepted or not reachable from here (e.g. another egress address): keep to the solver for a while.
+                    self._clearance_blocked_until = time.monotonic() + _CLEARANCE_RETRY_SECONDS
+                    logger.warn(f"SeedHub 通行凭据直读未被站点接受，{_CLEARANCE_RETRY_SECONDS // 60} 分钟内改为逐页求解")
+            if time.monotonic() >= self._clearance_blocked_until:
+                res = self.__solve(url, deadline)
+                if res is not None and self.__usable_clearance(self.__origin(url)) is None:
+                    # The solver handed out nothing reusable: stop queueing solves behind each other.
+                    self._clearance_blocked_until = time.monotonic() + _CLEARANCE_RETRY_SECONDS
+                return res
+        finally:
+            self._solve_gate.release()
+        # Page by page: nothing to share, so solves run side by side as before.
+        return self.__solve(url, deadline)
+
+    def __direct_get(self, url: str, deadline: Optional[float], clearance=None):
         from app.utils.http import RequestUtils
         solver = bool(self.__solver_config()[0])
         expected = self.__origin(url)
@@ -507,10 +658,34 @@ class SeedHubIndexer(_PluginBase):
             remaining = deadline - time.monotonic() if deadline is not None else self._timeout
             if remaining <= 0:
                 break
-            res = RequestUtils(
-                ua=self.UA, timeout=min(self._timeout, remaining), referer=f"{self._domain}/",
-                proxies=settings.PROXY if self._proxy else None,
-            ).get_res(url, allow_redirects=not solver)
+            if clearance is not None:
+                if not _PACER.acquire(deadline):
+                    raise _Throttled()
+                if deadline is not None:
+                    # Waiting for a turn used up part of the budget.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise _Throttled()
+                granted = min(self._timeout, remaining)
+                try:
+                    res = _ipv4_get(url, {"User-Agent": clearance.agent, "Referer": f"{self._domain}/"},
+                                    clearance.cookies, granted)
+                except requests.RequestException:
+                    # A stalled body surfaces as a connection error, so the exception type cannot tell.
+                    if granted < min(self._timeout, _CLEARANCE_VERDICT_SECONDS):
+                        # Cut short by the caller's deadline, not by the path.
+                        raise _Throttled()
+                    raise
+                if res.status_code == 429:
+                    clearance.failures = 0  # an answer all the same
+                    _PACER.penalize()
+                    logger.warn(f"SeedHub 站点限流，{_CLEARANCE_COOLDOWN_SECONDS} 秒内不再请求")
+                    raise _Throttled()
+            else:
+                res = RequestUtils(
+                    ua=self.UA, timeout=min(self._timeout, remaining), referer=f"{self._domain}/",
+                    proxies=settings.PROXY if self._proxy else None,
+                ).get_res(url, allow_redirects=not solver)
             if deadline is not None and time.monotonic() >= deadline:
                 break
             if not solver or res is None or res.status_code not in (301, 302, 303, 307, 308):
@@ -558,6 +733,7 @@ class SeedHubIndexer(_PluginBase):
             result = SimpleNamespace(status_code=200, text=solution["response"])
             if self.__challenge(result):
                 raise ValueError("challenge response")
+            self.__keep_clearance(url, solution)
         except (requests.RequestException, ValueError) as exc:
             logger.warn(f"SeedHub FlareSolverr 请求失败 ({type(exc).__name__})")
             return None
@@ -568,6 +744,28 @@ class SeedHubIndexer(_PluginBase):
         logger.info(f"SeedHub FlareSolverr {urlsplit(url).path.split('/')[1]} HTTP 200 "
                     f"{time.monotonic() - started:.1f}s")
         return result
+
+    def __keep_clearance(self, url: str, solution: dict) -> None:
+        cookies = solution.get("cookies")
+        if not isinstance(cookies, list) or time.monotonic() < self._clearance_blocked_until:
+            # Plain reads are suspended (or there is nothing to keep): this was a page-by-page solve.
+            return
+        host = urlsplit(url).hostname or ""
+        agent = solution.get("userAgent")
+        value = None
+        for cookie in cookies:
+            if not isinstance(cookie, dict) or cookie.get("name") != "cf_clearance":
+                continue
+            domain = str(cookie.get("domain") or "").lstrip(".").lower()
+            if domain and (host == domain or host.endswith("." + domain)):
+                value = cookie.get("value")
+        # Header-safe values only: a malformed one would fail every later request instead of this solve.
+        if (isinstance(agent, str) and re.fullmatch(r"[\x20-\x7e]{1,512}", agent)
+                and isinstance(value, str) and re.fullmatch(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{1,4096}", value)):
+            self._clearance = _Clearance(self.__origin(url), agent, {"cf_clearance": value})
+            # The browser's own page loads count against the same address.
+            _PACER.charge(_CLEARANCE_SOLVE_COST)
+            logger.info("SeedHub 已取得站点通行凭据，后续页面直读")
 
     def __discover(self, keyword: str, mtype: Optional[MediaType], deadline: Optional[float],
                    publish: Callable[[List[dict]], None]) -> List[Tuple[str, str]]:
@@ -639,6 +837,7 @@ class SeedHubIndexer(_PluginBase):
 
     def __do_search(self, site: dict, keyword: str, mtype: MediaType = None,
                     deadline: Optional[float] = None, alternate_keyword: bool = False) -> List[TorrentInfo]:
+        started = time.monotonic()
         if deadline is None:
             rows: List[dict] = []
             self.__discover(keyword, mtype, None, rows.extend)
@@ -652,12 +851,23 @@ class SeedHubIndexer(_PluginBase):
             rows, remaining = self.__gather_discovery(deadline - reserve, self.__discover, keyword, mtype)
             tried: set[str] = set()
             resolved, cache_hits, fetched, skipped = [], 0, 0, 0
+            returned: set[str] = set()
+            # Plain reads work: collect what the site's rate limit allows in a few seconds, across works.
+            soft = (time.monotonic() + _CLEARANCE_RESOLVE_SECONDS
+                    if self.__usable_clearance(self.__origin(self._domain)) else None)
             while rows:
                 # Leave time to look at another work if this work's seed links prove unusable.
                 resolve_deadline = deadline - min(6, max(0, (deadline - time.monotonic()) / 4)) if remaining else deadline
-                resolved, cache_hits, fetched, skipped = self.__resolve_rows(rows, resolve_deadline, tried,
-                                                                            2 if remaining else None)
-                if resolved or not remaining or time.monotonic() >= deadline:
+                # A seed can be listed under several works; return it once.
+                batch = self.__resolve_rows([row for row in rows if row["seed_id"] not in returned],
+                                            resolve_deadline, tried, 2 if remaining else None, soft, bool(resolved))
+                resolved += batch[0]
+                returned.update(row["seed_id"] for row in batch[0])
+                cache_hits, fetched, skipped = cache_hits + batch[1], fetched + batch[2], skipped + batch[3]
+                if not remaining or time.monotonic() >= deadline:
+                    break
+                if resolved and (soft is None or not _PACER.ready_by(soft)
+                                 or not self.__usable_clearance(self.__origin(self._domain))):
                     break
                 reserve = min(_SOLVER_RESOLVE_RESERVE_SECONDS, max(1, (deadline - time.monotonic()) / 3))
                 rows, remaining = self.__gather_discovery(deadline - reserve, self.__discover_details, remaining, mtype)
@@ -685,7 +895,7 @@ class SeedHubIndexer(_PluginBase):
                 uploadvolumefactor=1.0,
                 downloadvolumefactor=0.0,
             ))
-        logger.info(f"SeedHub 搜索 {keyword} 返回 {len(torrents)} 条"
+        logger.info(f"SeedHub 搜索 {keyword} 用时 {time.monotonic() - started:.1f} 秒，返回 {len(torrents)} 条"
                     f"(缓存命中 {cache_hits},新解析 {fetched},超预算跳过 {skipped})")
         return torrents
 
@@ -851,9 +1061,12 @@ class SeedHubIndexer(_PluginBase):
             self._cache_lock.release()
 
     def __resolve_rows(self, rows: List[dict], deadline: Optional[float] = None,
-                       tried: Optional[set[str]] = None, attempt_limit: Optional[int] = None) -> Tuple[List[dict], int, int, int]:
+                       tried: Optional[set[str]] = None, attempt_limit: Optional[int] = None,
+                       soft: Optional[float] = None, served: bool = False) -> Tuple[List[dict], int, int, int]:
         """
         为磁力行补齐 magnet:优先取持久缓存,未命中的按预算并发解析。
+        soft: 通行凭据可直读时的软截止;此时逐条限速解析并全部返回,而不是拿到首条就停。
+        served: 本轮搜索此前的作品已经有结果可返回。
         返回 (成功行, 缓存命中数, 新解析数, 超预算跳过数)
         """
         resolved: List[dict] = []
@@ -861,11 +1074,13 @@ class SeedHubIndexer(_PluginBase):
         cache_hits = 0
         budget = self._resolve_budget
         solver = bool(self.__solver_config()[0])
+        fast = solver and soft is not None
         if solver:
-            budget = min(budget, _SOLVER_RESOLVE_LIMIT)
+            if not fast:
+                budget = min(budget, _SOLVER_RESOLVE_LIMIT)
             if tried is not None:
                 budget = max(0, budget - len(tried))
-            if attempt_limit is not None:
+            if attempt_limit is not None and not fast:
                 budget = min(budget, attempt_limit)
             # Seed IDs are shared across pages; keep the first (preferred) row for each ID.
             unique = {}
@@ -881,7 +1096,7 @@ class SeedHubIndexer(_PluginBase):
             elif len(to_fetch) < budget and (tried is None or row["seed_id"] not in tried):
                 to_fetch.append(row)
         skipped = len(rows) - cache_hits - len(to_fetch)
-        if solver and resolved:
+        if solver and resolved and not fast:
             return resolved, cache_hits, 0, skipped + len(to_fetch)
 
         fetched = 0
@@ -897,10 +1112,18 @@ class SeedHubIndexer(_PluginBase):
                     magnet = None
                 return row, magnet, time.monotonic()
 
-            def resolve_first():
+            def resolve_in_turn():
+                found = []
                 for index, row in enumerate(to_fetch):
                     now = time.monotonic()
                     if deadline is not None and now >= deadline:
+                        break
+                    if solver and soft is not None and (served or resolved or found) and not _PACER.ready_by(soft):
+                        # Something to show already: don't queue behind the site's rate limit.
+                        break
+                    if (fast and (served or resolved or found or index >= _SOLVER_RESOLVE_LIMIT)
+                            and not self.__usable_clearance(self.__origin(self._domain))):
+                        # Plain reads stopped working mid-search: back to the page-by-page limits.
                         break
                     attempt_deadline = now + _SOLVER_MAGNET_ATTEMPT_SECONDS
                     if deadline is not None:
@@ -921,18 +1144,18 @@ class SeedHubIndexer(_PluginBase):
                         future.cancel()
                         continue
                     if result[2] <= attempt_deadline and self.__valid_btih(result[1]):
-                        return result
-                return None
+                        found.append(result)
+                        if not fast:
+                            break
+                return found
 
             executor = None if solver else ThreadPoolExecutor(max_workers=4)
             try:
-                results = ([resolve_first()] if executor is None else
+                results = (resolve_in_turn() if executor is None else
                            (future.result() for future in as_completed([
                                executor.submit(copy_context().run, resolve_row, row) for row in to_fetch
                            ])))
                 for result in results:
-                    if result is None:
-                        continue
                     row, magnet, completed_at = result
                     if magnet and (deadline is None or completed_at <= deadline):
                         row["magnet"] = magnet
