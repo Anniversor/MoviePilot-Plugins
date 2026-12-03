@@ -71,5 +71,5 @@ MoviePilot三方插件市场：https://github.com/thsrite/MoviePilot-Plugins/
 
 - `flaresolverr_url` 默认留空（保持原直连）。如配置，只在 SeedHub 直连遇到 HTTP 403 或 Cloudflare 挑战页时调用 FlareSolverr；它不是 HTTP 代理，不填在 MP 的全局代理里。
 - 使用受信任的 FlareSolverr。MoviePilot 使用 host 网络时可配 `http://127.0.0.1:8191`，不要对公网暴露服务，也不要在 URL 中嵌入账号或其他凭据。
-- `flaresolverr_timeout` 单次上限默认 36 秒（3–60 秒）；实际请求受本轮剩余时间限制。启用时每轮抓取预算 44 秒，单关键词搜索和详情发现用其中最多 16 秒；同时最多两个 Solver 请求，每批新磁力解析不超过 `min(resolve_budget, 4)`。已有磁力缓存依然可用；请求超时或服务不可用可能只返回部分结果。
+- `flaresolverr_timeout` 单次上限默认 36 秒（3–60 秒）；实际请求受本轮剩余时间限制。仅启用 FlareSolverr 时，整轮抓取硬上限为 60 秒：搜索页最多 22 秒，首选详情最多 18 秒，首轮发现最多 40 秒。优先精确作品，先处理首个有种源的详情；没有可用磁力才在剩余时间内查别名或下一作品。磁力按种源 ID 去重，首个有效缓存或新解析的结果即返回；单条解析最多 22 秒，按剩余时间给下一条留余量。全局仍最多两个无状态 Solver 请求，每个关键词新解析尝试数不超过 `min(resolve_budget, 4)`，仅异步持久化有效磁力。不启用时保留原直连行为。
 - 启用 FlareSolverr 时，插件直连只跟随同源跳转，只向 FlareSolverr 提交已配置域名的 URL，并同源校验它返回的最终 URL。FlareSolverr 的浏览器仍可能请求重定向目标及跨域子资源；同源校验不等于出站网络隔离。启用期间巡检失败不会自动换镜像或站点。想恢复旧行为时清空 `flaresolverr_url`，无需重启，也不必清空磁力缓存。
