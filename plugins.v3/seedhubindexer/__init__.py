@@ -18,10 +18,11 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
+from html import unescape
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 import requests
 from apscheduler.triggers.cron import CronTrigger
@@ -45,9 +46,17 @@ except ImportError:
 _SOLVER_SLOTS = threading.BoundedSemaphore(2)
 _DISCOVERY_SLOTS = threading.BoundedSemaphore(2)
 _DISCOVERY_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="seedhub-discovery")
-_SOLVER_SEARCH_SECONDS = 44
-_SOLVER_DISCOVERY_SECONDS = 16
+_CACHE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="seedhub-cache")
+_CACHE_STOP_WAIT_SECONDS = 2
+_MAGNET_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="seedhub-magnet")
+_MAGNET_SLOTS = threading.BoundedSemaphore(2)
+_SOLVER_SEARCH_SECONDS = 60
+_SOLVER_SEARCH_PAGE_SECONDS = 22
+_SOLVER_PRIMARY_DETAIL_SECONDS = 18
+_SOLVER_RESOLVE_RESERVE_SECONDS = 20
 _SOLVER_RESOLVE_LIMIT = 4
+_SOLVER_MAGNET_ATTEMPT_SECONDS = 22
+_SOLVER_NEXT_MAGNET_RESERVE_SECONDS = 5
 
 
 class SeedHubIndexer(_PluginBase):
@@ -58,7 +67,7 @@ class SeedHubIndexer(_PluginBase):
     # 插件图标
     plugin_icon = "https://sidhub.cc/favicon.ico"
     # 插件版本
-    plugin_version = "1.3.1"
+    plugin_version = "1.3.2"
     # 插件作者
     plugin_author = "Anniversor"
     # 作者主页
@@ -101,6 +110,13 @@ class SeedHubIndexer(_PluginBase):
         super().__init__()
         self._magnet_cache: Dict[str, str] = {}
         self._cache_lock = threading.Lock()
+        self._cache_idle = threading.Condition(self._cache_lock)
+        self._cache_loaded = False
+        self._cache_stopping = False
+        self._cache_write_failed = False
+        self._cache_dirty = False
+        self._cache_pending = False
+        self._search_solver: ContextVar[Optional[Tuple[str, int]]] = ContextVar("seedhub_search_solver", default=None)
 
     def init_plugin(self, config: dict = None):
         if config:
@@ -122,7 +138,9 @@ class SeedHubIndexer(_PluginBase):
         self._flaresolverr_timeout = self.__to_int(config.get("flaresolverr_timeout"), 36, 3, 60)
 
         # 磁力缓存(seed_id -> magnet,磁力不变可长期复用)
-        self._magnet_cache = self.get_data("magnet_map") or {}
+        if not self._cache_loaded:
+            self._magnet_cache = self.get_data("magnet_map") or {}
+            self._cache_loaded = True
 
         # 停掉旧的注册确认定时器(重载场景)
         self.__cancel_ensure_timer()
@@ -405,18 +423,28 @@ class SeedHubIndexer(_PluginBase):
         if not keywords:
             # 浏览模式(无关键词)不支持
             return []
+        solver_config = (self._flaresolverr_url, self._flaresolverr_timeout)
+        context_token = self._search_solver.set(solver_config)
         try:
-            deadline = time.monotonic() + _SOLVER_SEARCH_SECONDS if self._flaresolverr_url else None
-            for kw in keywords[:2]:
+            deadline = time.monotonic() + _SOLVER_SEARCH_SECONDS if solver_config[0] else None
+            for index, kw in enumerate(keywords[:2]):
                 if deadline is not None and time.monotonic() >= deadline:
                     break
-                results = self.__do_search(site, str(kw), mtype, deadline)
+                # One shared deadline. A later keyword can use spare time from a failed first lookup.
+                results = (self.__do_search(site, str(kw), mtype, deadline, True) if deadline is not None and index
+                           else self.__do_search(site, str(kw), mtype, deadline))
                 if results:
                     return results
             return []
         except Exception as e:
             logger.error(f"SeedHub 搜索出错:{str(e)}")
             return []
+        finally:
+            self._search_solver.reset(context_token)
+
+    def __solver_config(self) -> Tuple[str, int]:
+        config = self._search_solver.get()
+        return config if config is not None else (self._flaresolverr_url, self._flaresolverr_timeout)
 
     # endregion
 
@@ -447,7 +475,8 @@ class SeedHubIndexer(_PluginBase):
         瞬时失败(超时/连接异常/非200)自动重试:请求失败不等于站点无结果,
         中文关键词是 SeedHub 唯一有效索引,一次抖动不该让整轮搜索空手而归。
         """
-        if self._flaresolverr_url:
+        solver_url, _ = self.__solver_config()
+        if solver_url:
             expected = self.__origin(self._domain)
             if not expected or self.__origin(url) != expected:
                 return None
@@ -459,7 +488,7 @@ class SeedHubIndexer(_PluginBase):
                 res, final_url = self.__direct_get(url, deadline)
             except requests.RequestException:
                 res, final_url = None, url
-            if self._flaresolverr_url and res is not None and self.__challenge(res):
+            if solver_url and res is not None and self.__challenge(res):
                 return self.__solve(final_url, deadline)
             if res is not None and res.status_code == 200:
                 return res
@@ -472,7 +501,7 @@ class SeedHubIndexer(_PluginBase):
 
     def __direct_get(self, url: str, deadline: Optional[float]):
         from app.utils.http import RequestUtils
-        solver = bool(self._flaresolverr_url)
+        solver = bool(self.__solver_config()[0])
         expected = self.__origin(url)
         for _ in range(4):
             remaining = deadline - time.monotonic() if deadline is not None else self._timeout
@@ -499,8 +528,9 @@ class SeedHubIndexer(_PluginBase):
         return None, url
 
     def __solve(self, url: str, deadline: Optional[float]):
+        solver_url, solver_timeout = self.__solver_config()
         started = time.monotonic()
-        limit = self._flaresolverr_timeout + 2
+        limit = solver_timeout + 2
         deadline = min(deadline, started + limit) if deadline is not None else started + limit
         if not _SOLVER_SLOTS.acquire(timeout=max(0, deadline - started)):
             logger.warn("SeedHub FlareSolverr 并发队列超时")
@@ -509,12 +539,12 @@ class SeedHubIndexer(_PluginBase):
             remaining = deadline - time.monotonic()
             if remaining <= 1:
                 return None
-            timeout_ms = min(self._flaresolverr_timeout * 1000, int((remaining - 1) * 1000))
+            timeout_ms = min(solver_timeout * 1000, int((remaining - 1) * 1000))
             with requests.Session() as session:
                 session.trust_env = False
                 # HTTPAdapter accepts urllib3 Timeout; the requests stubs omit it.
                 transport_timeout = cast(Any, Timeout(total=remaining, connect=min(2, remaining)))
-                response = session.post(f"{self._flaresolverr_url}/v1", json={
+                response = session.post(f"{solver_url}/v1", json={
                     "cmd": "request.get", "url": url, "maxTimeout": max(1, timeout_ms),
                 }, timeout=transport_timeout, allow_redirects=False)
                 if response.status_code != 200:
@@ -540,66 +570,97 @@ class SeedHubIndexer(_PluginBase):
         return result
 
     def __discover(self, keyword: str, mtype: Optional[MediaType], deadline: Optional[float],
-                   publish: Callable[[List[dict]], None]) -> None:
+                   publish: Callable[[List[dict]], None]) -> List[Tuple[str, str]]:
         # 1. 搜索页:取作品条目
         search_url = f"{self._domain}/s/{quote(keyword, safe='')}/"
-        res = self.__request(search_url, deadline=deadline)
+        search_deadline = min(deadline, time.monotonic() + _SOLVER_SEARCH_PAGE_SECONDS) if deadline is not None else None
+        res = self.__request(search_url, deadline=search_deadline)
         if res is None or res.status_code != 200:
             logger.warn(f"SeedHub 搜索页请求失败:{search_url} "
                         f"status={res.status_code if res is not None else None}")
-            return
+            return []
         movies = self.__parse_search_page(res.text)
         if not movies:
             logger.info(f"SeedHub 搜索无结果:{keyword}")
-            return
-
-        # 2. 作品页:取磁力行
-        for mid, mtitle in movies[:self._max_movies]:
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            try:
-                publish(self.__fetch_movie_rows(mid, mtitle, mtype, deadline))
-            except Exception as e:
-                logger.warn(f"SeedHub 作品页解析失败 movies/{mid}:{str(e)}")
-
-    def __do_search(self, site: dict, keyword: str, mtype: MediaType = None,
-                    deadline: Optional[float] = None) -> List[TorrentInfo]:
-        collected: List[dict] = []
-        if deadline is None:
-            self.__discover(keyword, mtype, None, collected.extend)
-            rows = collected
-        else:
-            if not _DISCOVERY_SLOTS.acquire(blocking=False):
-                logger.info("SeedHub 发现任务已满，跳过本轮")
-                return []
-            discovery_deadline = min(deadline, time.monotonic() + _SOLVER_DISCOVERY_SECONDS)
-            rows_lock = threading.Lock()
-
-            def publish(batch: List[dict]) -> None:
-                with rows_lock:
-                    if time.monotonic() < discovery_deadline:
-                        collected.extend(batch)
-
-            try:
-                future = _DISCOVERY_POOL.submit(copy_context().run, self.__discover,
-                                                keyword, mtype, discovery_deadline, publish)
-            except Exception:
-                _DISCOVERY_SLOTS.release()
-                raise
-            future.add_done_callback(lambda _: _DISCOVERY_SLOTS.release())
-            try:
-                future.result(timeout=max(0, discovery_deadline - time.monotonic()))
-            except TimeoutError:
-                future.cancel()
-                logger.info("SeedHub 搜索/详情发现达到时间上限，保留已有条目")
-            with rows_lock:
-                rows = list(collected)
-
-        if not rows:
             return []
 
-        # 3. 解析磁力(带持久缓存与单次预算)
-        resolved, cache_hits, fetched, skipped = self.__resolve_rows(rows, deadline)
+        exact_ids = set()
+        if deadline is not None:
+            # Only reorder on unambiguous title equality, preserving site order within each group.
+            normalized = " ".join(keyword.split()).casefold()
+            exact_ids = {mid for mid, title in movies if " ".join(unescape(title).split()).casefold() == normalized}
+            movies.sort(key=lambda item: item[0] not in exact_ids)
+
+        return self.__discover_details(movies[:self._max_movies], mtype, deadline, publish)
+
+    def __discover_details(self, movies: List[Tuple[str, str]], mtype: Optional[MediaType], deadline: Optional[float],
+                           publish: Callable[[List[dict]], None]) -> List[Tuple[str, str]]:
+        # Resolve the first batch before fetching other works, unless solver mode is off.
+        for index, (mid, mtitle) in enumerate(movies):
+            detail_deadline = min(deadline, time.monotonic() + _SOLVER_PRIMARY_DETAIL_SECONDS) if deadline is not None else None
+            if detail_deadline is not None and time.monotonic() >= detail_deadline:
+                break
+            try:
+                rows = self.__fetch_movie_rows(mid, mtitle, mtype, detail_deadline)
+                if rows and (detail_deadline is None or time.monotonic() < detail_deadline):
+                    publish(rows)
+                    if deadline is not None:
+                        return movies[index + 1:]
+            except Exception as e:
+                logger.warn(f"SeedHub 作品页解析失败 movies/{mid}:{str(e)}")
+        return []
+
+    @staticmethod
+    def __gather_discovery(deadline: float, task: Callable, *args) -> Tuple[List[dict], List[Tuple[str, str]]]:
+        if time.monotonic() >= deadline or not _DISCOVERY_SLOTS.acquire(blocking=False):
+            return [], []
+        collected: List[dict] = []
+        lock = threading.Lock()
+
+        def publish(batch: List[dict]) -> None:
+            with lock:
+                if time.monotonic() < deadline:
+                    collected.extend(batch)
+
+        try:
+            future = _DISCOVERY_POOL.submit(copy_context().run, task, *args, deadline, publish)
+        except Exception:
+            _DISCOVERY_SLOTS.release()
+            raise
+        future.add_done_callback(lambda _: _DISCOVERY_SLOTS.release())
+        remaining = []
+        try:
+            remaining = future.result(timeout=max(0, deadline - time.monotonic())) or []
+        except TimeoutError:
+            future.cancel()
+            logger.info("SeedHub 搜索/详情发现达到时间上限，保留已有条目")
+        with lock:
+            return list(collected), remaining
+
+    def __do_search(self, site: dict, keyword: str, mtype: MediaType = None,
+                    deadline: Optional[float] = None, alternate_keyword: bool = False) -> List[TorrentInfo]:
+        if deadline is None:
+            rows: List[dict] = []
+            self.__discover(keyword, mtype, None, rows.extend)
+            if not rows:
+                return []
+            resolved, cache_hits, fetched, skipped = self.__resolve_rows(rows)
+        else:
+            reserve = _SOLVER_RESOLVE_RESERVE_SECONDS
+            if alternate_keyword:
+                reserve = min(reserve, max(1, (deadline - time.monotonic()) / 3))
+            rows, remaining = self.__gather_discovery(deadline - reserve, self.__discover, keyword, mtype)
+            tried: set[str] = set()
+            resolved, cache_hits, fetched, skipped = [], 0, 0, 0
+            while rows:
+                # Leave time to look at another work if this work's seed links prove unusable.
+                resolve_deadline = deadline - min(6, max(0, (deadline - time.monotonic()) / 4)) if remaining else deadline
+                resolved, cache_hits, fetched, skipped = self.__resolve_rows(rows, resolve_deadline, tried,
+                                                                            2 if remaining else None)
+                if resolved or not remaining or time.monotonic() >= deadline:
+                    break
+                reserve = min(_SOLVER_RESOLVE_RESERVE_SECONDS, max(1, (deadline - time.monotonic()) / 3))
+                rows, remaining = self.__gather_discovery(deadline - reserve, self.__discover_details, remaining, mtype)
 
         # 4. 构造 TorrentInfo(站点身份字段取自索引池合并后的 site 字典)
         torrents = []
@@ -634,9 +695,19 @@ class SeedHubIndexer(_PluginBase):
         """
         items: List[Tuple[str, str]] = []
         seen = set()
+        headings = {}
+        if self.__solver_config()[0]:
+            # Search cards may put the exact title next to a '#' link, not inside the link.
+            headings = {
+                mid: re.sub(r"<[^>]+>", "", title).strip()
+                for mid, title in re.findall(
+                    r'<h2\b[^>]*>\s*<a\b[^>]*\shref="/movies/(\d+)/"[^>]*>\s*#\s*</a>'
+                    r'((?:(?!<h2\b).)*?)</h2\s*>', html, re.S
+                )
+            }
         for m in re.finditer(r'<a[^>]+href="/movies/(\d+)/"[^>]*>(.*?)</a>', html, re.S):
             mid = m.group(1)
-            text = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+            text = headings.get(mid, "").strip() or re.sub(r"<[^>]+>", "", m.group(2)).strip()
             if mid in seen:
                 continue
             if not text or text == "#":
@@ -719,7 +790,68 @@ class SeedHubIndexer(_PluginBase):
         except ValueError:
             return 0.0
 
-    def __resolve_rows(self, rows: List[dict], deadline: Optional[float] = None) -> Tuple[List[dict], int, int, int]:
+    @staticmethod
+    def __valid_btih(magnet: Any) -> bool:
+        if not isinstance(magnet, str) or not magnet.startswith("magnet:?"):
+            return False
+        return any(re.fullmatch(r"urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})", value, re.I)
+                   for value in parse_qs(urlsplit(magnet).query).get("xt", ()))
+
+    def __flush_cache(self) -> None:
+        while True:
+            with self._cache_lock:
+                if not self._cache_dirty:
+                    self._cache_pending = False
+                    self._cache_idle.notify_all()
+                    return
+                snapshot = self._magnet_cache.copy()
+                self._cache_dirty = False
+            try:
+                self.save_data("magnet_map", snapshot)
+                with self._cache_lock:
+                    self._cache_write_failed = False
+            except Exception as error:
+                logger.warn(f"SeedHub 磁力缓存持久化失败 ({type(error).__name__})")
+                with self._cache_lock:
+                    self._cache_write_failed = True
+                    self._cache_dirty = True
+                    self._cache_pending = False
+                    self._cache_idle.notify_all()
+                return  # Keep the latest in-memory cache; don't loop on an unavailable store.
+
+    def __queue_cache_flush(self) -> None:
+        # Called with _cache_lock held, once per dirty batch.
+        if self._cache_pending:
+            return
+        self._cache_pending = True
+        try:
+            _CACHE_POOL.submit(copy_context().run, self.__flush_cache)
+        except RuntimeError:
+            self._cache_pending = False
+            self._cache_write_failed = True
+
+    def __cache_magnets(self, magnets: Dict[str, str], solver: bool) -> None:
+        if not magnets:
+            return
+        # The search result does not depend on storing/copying the cache while another worker holds the lock.
+        if not self._cache_lock.acquire(blocking=not solver):
+            return
+        try:
+            if self._cache_stopping:
+                return
+            self._magnet_cache.update(magnets)
+            if not solver and not self._cache_pending:
+                self.save_data("magnet_map", self._magnet_cache)
+                self._cache_dirty = False
+                self._cache_write_failed = False
+                return
+            self._cache_dirty = True
+            self.__queue_cache_flush()
+        finally:
+            self._cache_lock.release()
+
+    def __resolve_rows(self, rows: List[dict], deadline: Optional[float] = None,
+                       tried: Optional[set[str]] = None, attempt_limit: Optional[int] = None) -> Tuple[List[dict], int, int, int]:
         """
         为磁力行补齐 magnet:优先取持久缓存,未命中的按预算并发解析。
         返回 (成功行, 缓存命中数, 新解析数, 超预算跳过数)
@@ -727,36 +859,81 @@ class SeedHubIndexer(_PluginBase):
         resolved: List[dict] = []
         to_fetch: List[dict] = []
         cache_hits = 0
-        budget = min(self._resolve_budget, _SOLVER_RESOLVE_LIMIT) if self._flaresolverr_url else self._resolve_budget
+        budget = self._resolve_budget
+        solver = bool(self.__solver_config()[0])
+        if solver:
+            budget = min(budget, _SOLVER_RESOLVE_LIMIT)
+            if tried is not None:
+                budget = max(0, budget - len(tried))
+            if attempt_limit is not None:
+                budget = min(budget, attempt_limit)
+            # Seed IDs are shared across pages; keep the first (preferred) row for each ID.
+            unique = {}
+            for row in rows:
+                unique.setdefault(row["seed_id"], row)
+            rows = list(unique.values())
         for row in rows:
             magnet = self._magnet_cache.get(row["seed_id"])
-            if magnet:
+            if magnet and (not solver or self.__valid_btih(magnet)):
                 row["magnet"] = magnet
                 resolved.append(row)
                 cache_hits += 1
-            elif len(to_fetch) < budget:
+            elif len(to_fetch) < budget and (tried is None or row["seed_id"] not in tried):
                 to_fetch.append(row)
         skipped = len(rows) - cache_hits - len(to_fetch)
+        if solver and resolved:
+            return resolved, cache_hits, 0, skipped + len(to_fetch)
 
         fetched = 0
         new_magnets = {}
         if to_fetch and (deadline is None or time.monotonic() < deadline):
-            executor = ThreadPoolExecutor(max_workers=2 if self._flaresolverr_url else 4)
+            if tried is not None:
+                tried.update(row["seed_id"] for row in to_fetch)
+            def resolve_row(row: dict, attempt_deadline: Optional[float] = deadline):
+                try:
+                    magnet = self.__resolve_magnet(row["seed_id"], attempt_deadline)
+                except Exception as e:
+                    logger.debug(f"SeedHub 磁力解析异常 seed_id={row['seed_id']}:{str(e)}")
+                    magnet = None
+                return row, magnet, time.monotonic()
 
-            def resolve(seed_id: str):
-                magnet = self.__resolve_magnet(seed_id, deadline)
-                return magnet, time.monotonic()
-
-            try:
-                futures = {executor.submit(resolve, row["seed_id"]): row for row in to_fetch}
-                wait = max(0, deadline - time.monotonic()) if deadline is not None else None
-                for future in as_completed(futures, timeout=wait):
-                    row = futures[future]
+            def resolve_first():
+                for index, row in enumerate(to_fetch):
+                    now = time.monotonic()
+                    if deadline is not None and now >= deadline:
+                        break
+                    attempt_deadline = now + _SOLVER_MAGNET_ATTEMPT_SECONDS
+                    if deadline is not None:
+                        reserve = min(_SOLVER_NEXT_MAGNET_RESERVE_SECONDS, (deadline - now) / 3) if index + 1 < len(to_fetch) else 0
+                        attempt_deadline = min(attempt_deadline, deadline - reserve)
+                    if not _MAGNET_SLOTS.acquire(blocking=False):
+                        break
                     try:
-                        magnet, completed_at = future.result()
-                    except Exception as e:
-                        logger.debug(f"SeedHub 磁力解析异常 seed_id={row['seed_id']}:{str(e)}")
+                        future = _MAGNET_POOL.submit(copy_context().run, resolve_row, row, attempt_deadline)
+                    except Exception:
+                        _MAGNET_SLOTS.release()
+                        raise
+                    future.add_done_callback(lambda _: _MAGNET_SLOTS.release())
+                    try:
+                        result = future.result(timeout=max(0, attempt_deadline - time.monotonic()))
+                    except TimeoutError:
+                        # Running work still owns its slot and cannot publish a late result.
+                        future.cancel()
                         continue
+                    if result[2] <= attempt_deadline and self.__valid_btih(result[1]):
+                        return result
+                return None
+
+            executor = None if solver else ThreadPoolExecutor(max_workers=4)
+            try:
+                results = ([resolve_first()] if executor is None else
+                           (future.result() for future in as_completed([
+                               executor.submit(copy_context().run, resolve_row, row) for row in to_fetch
+                           ])))
+                for result in results:
+                    if result is None:
+                        continue
+                    row, magnet, completed_at = result
                     if magnet and (deadline is None or completed_at <= deadline):
                         row["magnet"] = magnet
                         resolved.append(row)
@@ -765,11 +942,9 @@ class SeedHubIndexer(_PluginBase):
             except TimeoutError:
                 logger.info("SeedHub 磁力解析达到搜索时间上限，返回已有结果")
             finally:
-                executor.shutdown(wait=deadline is None, cancel_futures=True)
-            if new_magnets:
-                with self._cache_lock:
-                    self._magnet_cache.update(new_magnets)
-                    self.save_data("magnet_map", self._magnet_cache)
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
+            self.__cache_magnets(new_magnets, solver)
         return resolved, cache_hits, fetched, skipped
 
     def __resolve_magnet(self, seed_id: str, deadline: Optional[float] = None) -> Optional[str]:
@@ -1006,6 +1181,24 @@ class SeedHubIndexer(_PluginBase):
         return []
 
     def stop_service(self):
+        deadline = time.monotonic() + _CACHE_STOP_WAIT_SECONDS
+        if not self._cache_lock.acquire(timeout=_CACHE_STOP_WAIT_SECONDS):
+            return False
+        try:
+            self._cache_stopping = True
+            idle = self._cache_idle.wait_for(lambda: not self._cache_pending,
+                                             timeout=max(0, deadline - time.monotonic()))
+            if idle and self._cache_dirty and time.monotonic() < deadline:
+                # One bounded retry even if all subsequent searches hit the in-memory cache.
+                self.__queue_cache_flush()
+                idle = self._cache_idle.wait_for(lambda: not self._cache_pending,
+                                                 timeout=max(0, deadline - time.monotonic()))
+            if not idle or self._cache_write_failed or self._cache_dirty:
+                self._cache_stopping = False
+                return False
+        finally:
+            self._cache_lock.release()
         self.__cancel_ensure_timer()
+        return True
 
     # endregion
