@@ -13,6 +13,7 @@ SeedHub索引:将 SeedHub(sidhub.cc)接入 MoviePilot 内建搜索。
 import base64
 import asyncio
 import functools
+import math
 import re
 import sys
 import threading
@@ -138,6 +139,100 @@ class _Clearance:
         self.failures = 0  # consecutive plain requests that got no answer
 
 
+# What the owner looks for first, in points. Only the order of relay-page reads depends on it.
+_PRIORITY_ZH_SUBTITLE = 40
+# Subtitles in Chinese must be spelled out: a Chinese title or a Mandarin dub says nothing about them.
+_ZH_SUBTITLE = re.compile(
+    r"中文字幕|中字|中英(?:[双雙]字|字幕|[双雙][语語]字幕|特效)"
+    r"|[简簡繁]{1,2}[体體中日英]{0,2}(?:字幕|[双雙][语語]|[内內][嵌封]|外[挂掛]|特效)"
+    r"|(?<![A-Za-z])(?:CHS|CHT|BIG5)(?![A-Za-z])", re.I)
+# "无中字", "暂无中文字幕", "不含简繁字幕": the note right before the marker says they are missing.
+_ZH_SUBTITLE_DENIED = re.compile(r"(?:[无無非缺未]|不含|不[带帶]|[没沒]有|未[含带帶])[简簡繁体體中日英文]*$")
+# One axis, best grade only. Dolby audio (Atmos, TrueHD, the site's own 杜比 tag) is not Dolby Vision.
+_PRIORITY_RANGE = (
+    (24, re.compile(r"(?<![A-Za-z0-9])(?:DV|DoVi)(?![A-Za-z0-9])|Dolby[ ._-]?Vision|杜比[视視]界", re.I)),
+    (20, re.compile(r"(?<![A-Za-z0-9])HDR10(?:\+|Plus|P)(?![A-Za-z0-9])", re.I)),
+    (18, re.compile(r"(?<![A-Za-z0-9])(?:HDR(?:10)?|HLG)(?![A-Za-z0-9])", re.I)),
+    # Says so itself; an unlabelled row may still be HDR and ranks above it.
+    (-4, re.compile(r"(?<![A-Za-z0-9])SDR(?![A-Za-z0-9])", re.I)),
+)
+# A line count in the release name is taken at its word. A bare 4K/UHD word or the site's 4K tag is trusted a
+# little less, and not at all on a row that names a lower line count or says it was downscaled from 4K.
+_PRIORITY_LINES = {4320: 22, 2160: 20, 1440: 14, 1080: 10, 720: 4}
+_PRIORITY_UHD_UNCONFIRMED = 18
+_LINES = re.compile(r"(?<!\d)(4320|2160|1440|1080|720|576|480)[pi](?![A-Za-z0-9])", re.I)
+_UHD_WORD = re.compile(r"(?<![A-Za-z0-9])(?:4K|UHD)(?![A-Za-z0-9])", re.I)
+_DOWNSCALED = re.compile(r"(?<![A-Za-z0-9])(?:DS4K|4KDS)(?![A-Za-z0-9])", re.I)
+# Size: full marks inside the band (GB per film), fading by a third per halving below it and by half per
+# doubling above it. It never removes a row, and a size that cannot be judged sits in the middle.
+_PRIORITY_SIZE = 16
+# GB per film, per 45-minute episode, per 24-minute episode: all the same bitrate as a 20-30 GB film.
+_SIZE_BANDS = {"movie": (20.0, 30.0), "tv": (6.0, 10.0), "anime": (3.2, 5.3)}
+_EPISODE_SIZE_LIMITS = (0.05, 40.0)  # outside this a row is not what its episode numbers claim
+_COLLECTION = re.compile(r"合集|共\s*\d+\s*部|(?<![A-Za-z])(?:Collection|Trilogy|Duology)(?![A-Za-z])", re.I)
+_EPISODE_RANGE = re.compile(r"(?<![A-Za-z])EP?(\d{1,4})\s*[-~]\s*(?:S\d{1,2})?(?:EP?)?(\d{1,4})"
+                            r"(?:v\d|END|Fin(?:al)?|Complete)?(?![\dA-Za-z])"
+                            r"|第\s*(\d{1,4})\s*[-~至到]\s*(\d{1,4})\s*[集话話]", re.I)
+_EPISODE_TOTAL = re.compile(r"全\s*(\d{1,4})\s*[集话話]|(\d{1,4})\s*[集话話]全")
+_EPISODE_SINGLE = re.compile(r"(?<![A-Za-z])(?:S\d{1,2})?EP?(\d{1,4})(?![\dA-Za-z])|第\s*(\d{1,4})\s*[集话話]"
+                             r"|\s-\s(\d{1,4})(?:v\d)?(?=\s*(?:[\[(]|$))", re.I)
+
+
+def _single_episode(title: str) -> Optional[int]:
+    """The episode a row is, when its name plainly says it is one episode and not a pack."""
+    if _EPISODE_RANGE.search(title) or _EPISODE_TOTAL.search(title):
+        return None
+    found = _EPISODE_SINGLE.search(title)
+    return int(next(number for number in found.groups() if number is not None)) if found else None
+
+
+def _episode_count(title: str) -> Optional[int]:
+    """Episodes in a row, when its name says so plainly; season packs without a count stay unknown."""
+    span = _EPISODE_RANGE.search(title)
+    if span:
+        first, last = (int(value) for value in span.groups() if value is not None)
+        return last - first + 1 if last >= first else None
+    total = _EPISODE_TOTAL.search(title)
+    if total:
+        return int(total.group(1) or total.group(2)) or None
+    return 1 if _EPISODE_SINGLE.search(title) else None
+
+
+def _size_priority(title: str, size: float, kind: Optional[str]) -> float:
+    band = _SIZE_BANDS.get(kind or "")
+    if kind == "movie":
+        parts = None if _COLLECTION.search(title) else 1  # a collection's size says little about each film
+    else:
+        parts = _episode_count(title)
+    gigabytes = size / 1024 ** 3 / parts if parts and size > 0 else 0.0
+    if not band or gigabytes <= 0:
+        return _PRIORITY_SIZE / 2
+    if kind != "movie" and not _EPISODE_SIZE_LIMITS[0] <= gigabytes <= _EPISODE_SIZE_LIMITS[1]:
+        return _PRIORITY_SIZE / 2
+    low, high = band
+    if gigabytes < low:
+        fit = 1 - math.log2(low / gigabytes) / 3
+    elif gigabytes > high:
+        fit = 1 - math.log2(gigabytes / high) / 2
+    else:
+        fit = 1.0
+    return round(_PRIORITY_SIZE * max(0.0, fit), 2)
+
+
+def _seed_priority(title: str, features: List[str], size: float, kind: Optional[str]) -> float:
+    """How much a magnet row matches the owner's preferences; unknown traits cost nothing."""
+    score = _size_priority(title, size, kind)
+    if any(not _ZH_SUBTITLE_DENIED.search(title[:found.start()]) for found in _ZH_SUBTITLE.finditer(title)):
+        score += _PRIORITY_ZH_SUBTITLE
+    score += next((points for points, marker in _PRIORITY_RANGE if marker.search(title)), 0)
+    lines = {int(found) for found in _LINES.findall(title)}
+    if lines:
+        score += _PRIORITY_LINES.get(min(lines), 0)
+    elif not _DOWNSCALED.search(title) and (_UHD_WORD.search(title) or "4K" in features):
+        score += _PRIORITY_UHD_UNCONFIRMED
+    return score
+
+
 class _IPv4Adapter(HTTPAdapter):
     def init_poolmanager(self, *args, **kwargs):
         # The solver's browser leaves through Docker's IPv4 NAT; its clearance is bound to that address.
@@ -161,7 +256,7 @@ class SeedHubIndexer(_PluginBase):
     # 插件图标
     plugin_icon = "https://sidhub.cc/favicon.ico"
     # 插件版本
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     # 插件作者
     plugin_author = "Anniversor"
     # 作者主页
@@ -958,6 +1053,8 @@ class SeedHubIndexer(_PluginBase):
         block_m = re.search(r'<ul class="seeds".*?</ul>', html, re.S)
         if not block_m:
             return []
+        kind = {1: "movie", 3: "tv"}.get(cat_id) or {MediaType.MOVIE: "movie",
+                                                      MediaType.TV: "anime" if cat_id == 2 else "tv"}.get(mtype)
 
         rows = []
         for li in re.finditer(r"<li>(.*?)</li>", block_m.group(0), re.S):
@@ -973,24 +1070,46 @@ class SeedHubIndexer(_PluginBase):
             feats = re.findall(r'<code class="seed-feature">([^<]+)</code>', chunk)
             time_m = re.search(r'<span class="create-time"[^>]*>([^<]+)</span>', chunk)
             pubdate = (time_m.group(1).strip() + ":00") if time_m else None
+            size = self.__parse_size(size_m.group(1) if size_m else "")
             rows.append({
                 "seed_id": sid_m.group(1),
                 "title": clean_title,
                 "description": " ".join(x for x in [mtitle] + feats if x),
-                "size": self.__parse_size(size_m.group(1) if size_m else ""),
+                "size": size,
                 "pubdate": pubdate,
                 "page_url": page_url,
+                # Scored on the name as listed: the bracket cut off above is not always the size.
+                "priority": _seed_priority(unescape(raw_title), feats, size, kind),
+                "episode": None if kind == "movie" else _single_episode(unescape(raw_title)),
             })
-            if len(rows) >= self._max_seeds:
-                break
-        return rows
+        # A series still airing: its newest few episodes keep one place each (their best row), or the latest
+        # episode would never be read behind the better rows of older ones. The site lists newest first.
+        held: Dict[int, dict] = {}
+        for row in rows:
+            if row["episode"] is None:
+                continue
+            if row["episode"] not in held:
+                if len(held) < self._max_seeds // 4:
+                    held[row["episode"]] = row
+            elif row["priority"] > held[row["episode"]]["priority"]:
+                held[row["episode"]] = row
+        # A search can afford few relay pages, so the preferred rows go first.
+        rows.sort(key=lambda row: -row["priority"])
+        kept = {id(row) for row in held.values()}
+        kept.update([id(row) for row in rows if id(row) not in kept][:self._max_seeds - len(kept)])
+        chosen, rest = ([row for row in rows if (id(row) in kept) is wanted] for wanted in (True, False))
+        # Rows resolved on earlier searches cost nothing: they stand in until the chosen ones have a magnet.
+        standby = [row for row in rest if self._magnet_cache.get(row["seed_id"])]
+        for row in standby:
+            row["standby"] = True
+        return chosen + standby
 
     @staticmethod
     def __parse_size(text: str) -> float:
         """
-        解析 62G/57.31G/800M 形式的大小为字节数。
+        解析 62G/57.31GB/25.5 GiB/800M 形式的大小为字节数。
         """
-        m = re.match(r"([\d.]+)\s*([KMGTP]?)B?$", (text or "").strip(), re.I)
+        m = re.match(r"([\d.]+)\s*([KMGTP]?)i?B?$", (text or "").strip(), re.I)
         if not m:
             return 0.0
         mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3,
@@ -1087,17 +1206,45 @@ class SeedHubIndexer(_PluginBase):
             for row in rows:
                 unique.setdefault(row["seed_id"], row)
             rows = list(unique.values())
-        for row in rows:
+
+        def cached(row: dict) -> Optional[str]:
             magnet = self._magnet_cache.get(row["seed_id"])
-            if magnet and (not solver or self.__valid_btih(magnet)):
+            return magnet if magnet and (not solver or self.__valid_btih(magnet)) else None
+
+        # Cached rows beyond a work's row limit: never fetched, shown only in places the limit leaves free.
+        standby = [row for row in rows if row.get("standby") and cached(row)]
+        rows = [row for row in rows if not row.get("standby")]
+
+        def with_standby(found: List[dict]) -> int:
+            taken: Dict[Any, int] = {}
+            for row in found:
+                taken[row.get("page_url")] = taken.get(row.get("page_url"), 0) + 1
+            used = 0
+            for row in standby:
+                magnet = cached(row)
+                if magnet and taken.get(row["page_url"], 0) < self._max_seeds:
+                    row["magnet"] = magnet
+                    found.append(row)
+                    taken[row["page_url"]] = taken.get(row["page_url"], 0) + 1
+                    used += 1
+            return used
+
+        for row in rows:
+            magnet = cached(row)
+            if magnet:
                 row["magnet"] = magnet
                 resolved.append(row)
                 cache_hits += 1
             elif len(to_fetch) < budget and (tried is None or row["seed_id"] not in tried):
                 to_fetch.append(row)
         skipped = len(rows) - cache_hits - len(to_fetch)
-        if solver and resolved and not fast:
-            return resolved, cache_hits, 0, skipped + len(to_fetch)
+        if solver and not fast:
+            # Page by page a magnet costs a browser launch: anything cached, in the limit or not, is the answer.
+            cache_hits += with_standby(resolved)
+            if resolved:
+                return resolved, cache_hits, 0, skipped + len(to_fetch)
+        # A cached row to show is reason enough not to queue behind the rate limit.
+        served = served or bool(standby)
 
         fetched = 0
         new_magnets = {}
@@ -1168,7 +1315,7 @@ class SeedHubIndexer(_PluginBase):
                 if executor is not None:
                     executor.shutdown(wait=True, cancel_futures=True)
             self.__cache_magnets(new_magnets, solver)
-        return resolved, cache_hits, fetched, skipped
+        return resolved, cache_hits + with_standby(resolved), fetched, skipped
 
     def __resolve_magnet(self, seed_id: str, deadline: Optional[float] = None) -> Optional[str]:
         res = self.__request(f"{self._domain}/link_start/?seed_id={seed_id}", deadline=deadline)

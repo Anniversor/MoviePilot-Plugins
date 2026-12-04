@@ -253,8 +253,11 @@ class SeedHubTransport(unittest.TestCase):
         threading.Thread(target=lambda: [pacer.acquire(None) for _ in range(12)] and finished.set(), daemon=True).start()
         self.assertTrue(finished.wait(2))
 
-    def site_pages(self, works: dict[str, list[int]], paced=False):
-        """Solver serves the list page (and a clearance); plain reads serve details and relay pages."""
+    def site_pages(self, works: dict[str, list], paced=False, category=None):
+        """Solver serves the list page (and a clearance); plain reads serve details and relay pages.
+
+        A seed is its id, or (id, release name, size as the site prints it, *site tags).
+        """
         self.plugin.init_plugin({'flaresolverr_url': self.url})
         self.plugin._enabled = True
         self.plugin.save_data = Mock()
@@ -265,13 +268,45 @@ class SeedHubTransport(unittest.TestCase):
             if '/s/' in url:
                 return self.page(listing)
             if '/movies/' in url:
-                seeds = works[url.rstrip('/').rsplit('/', 1)[1]]
-                return self.page('<ul class="seeds">' + ''.join(
-                    f'<li><a href="/link_start/?seed_id={seed}" title="Seed {seed}">x</a></li>' for seed in seeds) + '</ul>')
-            return self.page('<script>const data = "%s"</script>' % base64.b64encode(
-                self.magnet(url.rsplit('=', 1)[1]).encode()).decode())
+                return self.page(self.detail(works[url.rstrip('/').rsplit('/', 1)[1]], category))
+            return self.page(self.relay(url.rsplit('=', 1)[1]))
 
         return self.fast_pages(fast, paced=paced)
+
+    @staticmethod
+    def detail(seeds, category=None):
+        def row(seed):
+            seed, title, size, *tags = seed if isinstance(seed, tuple) else (seed, f'Seed {seed}', '')
+            return (f'<li><a href="/link_start/?seed_id={seed}" title="{title}">x</a>'
+                    + (f'<code class="size">{size}</code>' if size else '')
+                    + ''.join(f'<code class="seed-feature">{tag}</code>' for tag in tags) + '</li>')
+
+        return ((f'<a href="/categories/{category}/types/1/">c</a>' if category else '')
+                + '<ul class="seeds">' + ''.join(map(row, seeds)) + '</ul>')
+
+    @classmethod
+    def relay(cls, seed):
+        return '<script>const data = "%s"</script>' % base64.b64encode(cls.magnet(seed).encode()).decode()
+
+    def page_by_page_site(self, seeds, category=1, solver=True):
+        """No clearance to reuse: every page costs a browser launch (or, without a solver, a plain request).
+
+        Returns the paths requested.
+        """
+        self.plugin.init_plugin({'flaresolverr_url': self.url} if solver else {})
+        self.plugin._enabled = True
+        self.plugin.save_data = Mock()
+        asked = []
+
+        def request(url, deadline=None):
+            path = url.removeprefix('https://sidhub.cc')
+            asked.append(path)
+            return SimpleNamespace(status_code=200, text=(
+                '<a href="/movies/11/">Test</a>' if path.startswith('/s/') else
+                self.detail(seeds, category) if path.startswith('/movies/') else self.relay(path.rsplit('=', 1)[1])))
+
+        self.plugin._SeedHubIndexer__request = request
+        return asked
 
     @staticmethod
     def magnet(seed):
@@ -279,6 +314,211 @@ class SeedHubTransport(unittest.TestCase):
 
     def search(self):
         return self.plugin.search_torrents(site={'id': 8, 'domain': 'sidhub.cc'}, keyword='test')
+
+    @staticmethod
+    def relay_reads(fast):
+        """Seed ids whose relay page was read, in the order the reads were made."""
+        return [int(call.args[0].rsplit('=', 1)[1]) for call in fast.call_args_list if 'seed_id=' in call.args[0]]
+
+    def test_preferred_rows_far_down_a_long_list_are_resolved_first(self):
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 31)]
+        wanted = [(seed, f'作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G{seed}', '25.5GB') for seed in range(31, 36)]
+        fast = self.site_pages({'11': plain[:25] + wanted + plain[25:]}, category=1)
+        found = [row.enclosure for row in self.search()]
+        # Twenty rows as before: the five preferred ones, then the list's own order.
+        self.assertEqual(self.relay_reads(fast), [31, 32, 33, 34, 35, *range(1, 16)])
+        self.assertEqual(sorted(found), sorted(self.magnet(seed) for seed in (*range(31, 36), *range(1, 16))))
+
+    def test_size_is_judged_the_same_in_whatever_unit_the_site_prints_it(self):
+        sizes = ('', '25.5GB', '25.5G', '25.5 GiB', '26112MB', '26112 MiB', '0.0249TB', '26738688 KB', '25.5 gb')
+        fast = self.site_pages({'11': [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', size)
+                                       for seed, size in enumerate(sizes, 1)]}, category=1)
+        self.search()
+        # Every stated size is the same well-sized film; only the row without a size waits behind them.
+        self.assertEqual(self.relay_reads(fast), [2, 3, 4, 5, 6, 7, 8, 9, 1])
+
+    def test_cached_ordinary_rows_do_not_hold_the_places_of_preferred_rows_not_yet_resolved(self):
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 21)]
+        wanted = [(seed, f'作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G{seed}', '25.5GB') for seed in range(31, 36)]
+        fast = self.site_pages({'11': plain + wanted}, category=1)
+        # What the plugin had cached before it knew about preferences: the list's first twenty rows.
+        self.plugin._magnet_cache = {str(seed): self.magnet(seed) for seed in range(1, 21)}
+        found = [row.enclosure for row in self.search()]
+        self.assertEqual(self.relay_reads(fast), [31, 32, 33, 34, 35])
+        # Still twenty rows: the preferred ones take the places of the last ordinary ones.
+        self.assertEqual(sorted(found), sorted(self.magnet(seed) for seed in (*range(31, 36), *range(1, 16))))
+
+    def test_cached_rows_fill_the_result_while_preferred_rows_are_still_being_resolved(self):
+        clock = self.fake_clock()
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 21)]
+        wanted = [(seed, f'作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G{seed}', '25.5GB') for seed in range(31, 61)]
+        fast = self.site_pages({'11': plain + wanted}, paced=True, category=1)
+        self.plugin._magnet_cache = {str(seed): self.magnet(seed) for seed in range(1, 21)}
+        began, shown = clock.now, []
+        for _ in range(4):
+            shown.append({row.enclosure for row in self.search()})
+        self.assertLessEqual(clock.now - began, 4 * (getattr(self.module, '_CLEARANCE_RESOLVE_SECONDS') + 2))
+        self.assertEqual([len(found) for found in shown], [20] * 4)
+        # Each search adds preferred rows in their order and gives up as many of the cached ordinary ones.
+        self.assertEqual(self.relay_reads(fast), list(range(31, 51)))
+        preferred = [len(found & {self.magnet(seed) for seed in range(31, 61)}) for found in shown]
+        self.assertTrue(0 < preferred[0] < preferred[1] < 20 and preferred[-1] == 20, preferred)
+        self.assertEqual(shown[0], {self.magnet(seed) for seed in (*range(31, 31 + preferred[0]),
+                                                                   *range(1, 21 - preferred[0]))})
+
+    def test_cached_rows_are_returned_without_waiting_out_preferred_rows_whose_links_are_dead(self):
+        clock = self.fake_clock()
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 21)]
+        wanted = [(seed, f'作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G{seed}', '25.5GB') for seed in range(31, 61)]
+        fast = self.site_pages({'11': plain + wanted}, paced=True, category=1)
+        pages = fast.side_effect
+        fast.side_effect = lambda url, *rest: (self.page('<p>link removed</p>') if 'seed_id=' in url
+                                               else pages(url, *rest))
+        self.plugin._magnet_cache = {str(seed): self.magnet(seed) for seed in range(1, 21)}
+        began = clock.now
+        self.assertEqual({row.enclosure for row in self.search()}, {self.magnet(seed) for seed in range(1, 21)})
+        self.assertLessEqual(clock.now - began, getattr(self.module, '_CLEARANCE_RESOLVE_SECONDS') + 2)
+
+    def test_unusable_cached_rows_are_not_a_reason_to_stop_looking_for_a_first_result(self):
+        clock = self.fake_clock()
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 21)]
+        wanted = [(seed, f'作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G{seed}', '25.5GB') for seed in range(31, 61)]
+        fast = self.site_pages({'11': plain + wanted}, paced=True, category=1)
+        pages = fast.side_effect
+        fast.side_effect = lambda url, *rest: (self.page('<p>link removed</p>') if 'seed_id=' in url
+                                               and int(url.rsplit('=', 1)[1]) < 43 else pages(url, *rest))
+        self.plugin._magnet_cache = {str(seed): 'magnet:?xt=urn:btih:not-a-hash' for seed in range(1, 21)}
+        began = clock.now
+        self.assertIn(self.magnet(43), {row.enclosure for row in self.search()})
+        self.assertGreater(clock.now - began, getattr(self.module, '_CLEARANCE_RESOLVE_SECONDS') + 2)
+
+    def test_page_by_page_search_spends_its_one_magnet_read_on_the_preferred_row(self):
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 31)]
+        asked = self.page_by_page_site(plain + [(31, '作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G31', '25.5GB')])
+        self.assertEqual([row.enclosure for row in self.search()], [self.magnet(31)])
+        self.assertEqual(asked, ['/s/test/', '/movies/11/', '/link_start/?seed_id=31'])
+
+    def test_page_by_page_search_with_anything_cached_launches_no_browser_for_a_magnet(self):
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 21)]
+        wanted = [(seed, f'作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G{seed}', '25.5GB') for seed in range(31, 61)]
+        asked = self.page_by_page_site(plain + wanted)
+        self.plugin._magnet_cache = {str(seed): self.magnet(seed) for seed in range(1, 21)}
+        self.assertEqual({row.enclosure for row in self.search()}, {self.magnet(seed) for seed in range(1, 21)})
+        self.assertEqual(asked, ['/s/test/', '/movies/11/'])
+
+    def test_search_without_a_solver_also_keeps_the_preferred_row_within_its_row_limit(self):
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 31)]
+        asked = self.page_by_page_site(plain + [(31, '作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G31', '25.5GB')],
+                                       solver=False)
+        self.assertEqual({row.enclosure for row in self.search()},
+                         {self.magnet(seed) for seed in (31, *range(1, 20))})
+        self.assertEqual(len(asked), 2 + 20)
+
+    @staticmethod
+    def airing(newest, older=range(12, 0, -1)):
+        """A series page, newest first: plain rows for the newest episodes, two preferred rows for each older one."""
+        rows = [(1000 + number, f'Show.S01E{number:02d}.1080p.WEB-DL.H264-GRP', '1.8G') for number in newest]
+        return rows + [(number * 10 + copy, f'剧[简繁英字幕].Show.S01E{number:02d}.2160p.HDR.x265-G{copy}', '7.5G')
+                       for number in older for copy in (1, 2)]
+
+    def test_an_episode_that_just_aired_is_not_crowded_out_by_better_rows_of_older_episodes(self):
+        for category, mtype in ((3, None), (2, MediaType.TV), (2, None)):
+            with self.subTest(category=category, mtype=mtype):
+                asked = self.page_by_page_site(self.airing([13]), category=category, solver=False)
+                self.plugin._magnet_cache = {}
+                found = {row.enclosure for row in self.plugin.search_torrents(
+                    site={'id': 8, 'domain': 'sidhub.cc'}, keyword='test', mtype=mtype)}
+                self.assertIn(self.magnet(1013), found)
+                self.assertEqual((len(found), len(asked)), (20, 2 + 20))
+
+    def test_only_a_quarter_of_the_row_limit_is_held_for_the_newest_episodes(self):
+        self.page_by_page_site(self.airing(range(30, 12, -1)), category=3, solver=False)
+        found = {row.enclosure for row in self.search()}
+        self.assertEqual({seed for seed in range(1013, 1031) if self.magnet(seed) in found}, set(range(1026, 1031)))
+        self.assertEqual(len(found), 20)
+        # The better row of an episode is the one held, and a pack is not an episode.
+        rows = [(1, 'Show.S01E13.720p.WEB-DL.H264-GRP', '1G'), (2, 'Show.S01E13.1080p.WEB-DL.H264-GRP', '1.8G'),
+                (3, 'Show.S01E01-E13.720p.WEB-DL.H264-GRP', '13G')] + self.airing([], older=range(12, 1, -1))
+        self.page_by_page_site(rows, category=3, solver=False)
+        self.plugin._magnet_cache = {}
+        found = {row.enclosure for row in self.search()}
+        self.assertEqual({seed for seed in (1, 2, 3) if self.magnet(seed) in found}, {2})
+
+    def test_a_film_page_holds_no_rows_back_for_what_looks_like_an_episode_number(self):
+        plain = [(seed, f'The.Work.2026.E{seed:02d}.1080p.BluRay.x264-GRP', '9.5G') for seed in range(1, 6)]
+        wanted = [(seed, f'作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G{seed}', '25.5GB') for seed in range(31, 61)]
+        self.page_by_page_site(plain + wanted, category=1, solver=False)
+        self.assertEqual({row.enclosure for row in self.search()}, {self.magnet(seed) for seed in range(31, 51)})
+
+    def cached_plain_rows_behind_preferred_ones(self, solver):
+        plain = [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in range(1, 21)]
+        wanted = [(seed, f'作品[中文字幕].The.Work.2026.2160p.HDR10.x265-G{seed}', '25.5GB') for seed in range(31, 61)]
+        asked = self.page_by_page_site(plain + wanted, solver=solver)
+        self.plugin._magnet_cache = {str(seed): self.magnet(seed) for seed in range(1, 21)}
+        return asked
+
+    def test_search_without_a_solver_fills_the_places_its_budget_leaves_with_cached_rows(self):
+        asked = self.cached_plain_rows_behind_preferred_ones(solver=False)
+        self.plugin._resolve_budget = 5
+        self.assertEqual({row.enclosure for row in self.search()},
+                         {self.magnet(seed) for seed in (*range(31, 36), *range(1, 16))})
+        self.assertEqual(len(asked), 2 + 5)
+
+    def test_page_by_page_search_adds_cached_rows_to_a_cached_preferred_one(self):
+        asked = self.cached_plain_rows_behind_preferred_ones(solver=True)
+        self.plugin._magnet_cache['31'] = self.magnet(31)
+        self.assertEqual({row.enclosure for row in self.search()}, {self.magnet(seed) for seed in (31, *range(1, 20))})
+        self.assertEqual(asked, ['/s/test/', '/movies/11/'])
+
+    def test_a_page_of_unknown_category_is_sized_as_the_kind_of_work_searched_for(self):
+        rows = [(1, 'Show.S01E07.1080p.WEB-DL-GRP', '25G'), (2, 'Show.S01E07.1080p.WEB-DL-G2', '9G')]
+        for mtype, order in ((MediaType.TV, [2, 1]), (MediaType.MOVIE, [1, 2]), (None, [1, 2])):
+            with self.subTest(mtype=mtype):
+                fast = self.site_pages({'11': rows})
+                self.plugin._magnet_cache = {}
+                self.plugin.search_torrents(site={'id': 8, 'domain': 'sidhub.cc'}, keyword='test', mtype=mtype)
+                self.assertEqual(self.relay_reads(fast), order)
+
+    def test_a_better_looking_row_of_another_work_does_not_jump_ahead_of_the_first_work(self):
+        fast = self.site_pages({'11': [(seed, f'The.Work.2026.1080p.BluRay.x264-G{seed}', '9.5G') for seed in (1, 2, 3)],
+                                '12': [(seed, f'别的作品[中文字幕].Other.2026.2160p.DV.x265-G{seed}', '25.5GB')
+                                       for seed in (4, 5, 6)]}, category=1)
+        self.assertEqual(len(self.search()), 6)
+        self.assertEqual(self.relay_reads(fast), [1, 2, 3, 4, 5, 6])
+
+    def test_episode_size_is_judged_by_the_kind_of_work_the_page_and_the_search_say_it_is(self):
+        episode = [(1, '[GRP] Show - 07 [1080p]', '9G'), (2, '[GRP] Show - 07 [1080p][v2]', '4G'),
+                   (3, '[GRP] Show - 07 [1080p][v3]', '25G')]
+        for category, mtype, order in ((3, None, [1, 2, 3]),  # a drama episode: 9 GB fits, 4 GB is small
+                                       (2, MediaType.TV, [2, 1, 3]),  # a half-hour cartoon episode: 4 GB fits
+                                       (2, MediaType.MOVIE, [3, 1, 2]),  # an animated film
+                                       (2, None, [1, 2, 3])):  # cartoon of unknown length: left in site order
+            with self.subTest(category=category, mtype=mtype):
+                fast = self.site_pages({'11': episode}, category=category)
+                self.plugin._magnet_cache = {}
+                self.plugin.search_torrents(site={'id': 8, 'domain': 'sidhub.cc'}, keyword='test', mtype=mtype)
+                self.assertEqual(self.relay_reads(fast), order)
+
+    def measured_search(self, seeds):
+        """A first search on a fresh plugin under the real pacing: (relay reads, other pages, launches, seconds)."""
+        self.module = load_plugin()
+        self.plugin = self.module.SeedHubIndexer()
+        self.plugin.get_data = lambda _key: None
+        clock, launches = self.fake_clock(), len(self.server.calls)
+        fast = self.site_pages({'11': seeds}, paced=True, category=1)
+        began = clock.now
+        self.search()
+        reads = len(self.relay_reads(fast))
+        return reads, fast.call_count - reads, len(self.server.calls) - launches, round(clock.now - began, 6)
+
+    def test_a_long_list_costs_no_more_requests_or_time_than_its_first_twenty_rows_used_to(self):
+        seeds = [(seed, (f'作品[中文字幕].The.Work.2026.2160p.DV.x265-G{seed}' if seed % 7 == 0
+                         else f'The.Work.2026.1080p.BluRay.x264-G{seed}'), '25.5GB') for seed in range(1, 197)]
+        before, now = self.measured_search(seeds[:20]), self.measured_search(seeds)
+        self.assertTrue(4 <= now[0] <= before[0], (before, now))
+        self.assertEqual(now[1:3], before[1:3])
+        self.assertLessEqual(now[3], before[3])
+        self.assertLessEqual(now[3], getattr(self.module, '_CLEARANCE_RESOLVE_SECONDS') + 2)
 
     def test_search_with_working_clearance_returns_every_seed_after_one_browser_launch(self):
         self.site_pages({'11': [1, 2, 3]})
