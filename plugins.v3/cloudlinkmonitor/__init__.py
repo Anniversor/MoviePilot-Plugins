@@ -5,7 +5,6 @@ import inspect
 import json
 import os
 import re
-import shutil
 import socket
 import threading
 import time
@@ -306,7 +305,7 @@ class CloudLinkMonitor(_PluginBase):
     # 插件图标
     plugin_icon = "Linkease_A.png"
     # 插件版本
-    plugin_version = "3.7.0"
+    plugin_version = "3.7.1"
     # 插件作者
     plugin_author = "thsrite,Anniversor"
     # 作者主页
@@ -756,16 +755,7 @@ class CloudLinkMonitor(_PluginBase):
                         group = self.__order_batch(mf, batch_root, group)
                     for file_path in group:
                         self.__handle_file(event_path=str(file_path), mon_path=mon_path, from_reconcile=True)
-            if self._junk_clean:
-                try:
-                    self.__clean_junk_dirs()
-                except Exception as e:
-                    logger.error(f"清理垃圾目录失败：{str(e)}")
-            if self._leftover_policy and self._leftover_policy != "off":
-                try:
-                    self.__clean_leftover_dirs()
-                except Exception as e:
-                    logger.error(f"清理整理残留失败：{str(e)}")
+            # 不自动清理源目录：列表中不见媒体，不能证明整批已完成或目标可读。
             logger.info("云盘目录定时对账完成")
         finally:
             if busy:
@@ -1007,44 +997,6 @@ class CloudLinkMonitor(_PluginBase):
             except Exception:
                 continue
         return False
-
-    def __clean_junk_dirs(self):
-        """
-        清理监控目录下只剩垃圾文件（广告/推广/空目录）的一级子目录。
-        含任何未被排除的媒体/字幕/音轨文件或未知类型文件时保守不动。
-        """
-        junk_exts = [e.strip().lower() for e in (self._junk_exts or "").split(",") if e.strip()]
-        keep_exts = [str(e).lower() for e in
-                     (settings.RMT_MEDIAEXT + settings.RMT_SUBEXT + getattr(settings, "RMT_AUDIOEXT", []))]
-        keywords = self.__exclude_patterns()
-        for mon_path in self._dirconf.keys():
-            if self._dirconf.get(mon_path) is None:
-                continue
-            root = Path(mon_path)
-            if not root.exists():
-                continue
-            for child in root.iterdir():
-                try:
-                    if not child.is_dir():
-                        continue
-                    all_files = [f for f in child.rglob("*") if f.is_file()]
-                    has_valuable = False
-                    for f in all_files:
-                        if f.suffix.lower() in keep_exts and not self.__match_any(keywords, str(f)):
-                            has_valuable = True
-                            break
-                    if has_valuable:
-                        continue
-                    if all_files and not all(
-                            f.suffix.lower() in junk_exts or self.__match_any(keywords, str(f))
-                            for f in all_files):
-                        # 含未知类型文件，保守起见不动
-                        continue
-                    logger.warn(f"对账清理：删除垃圾目录 {child}（含 {len(all_files)} 个垃圾文件）")
-                    shutil.rmtree(child, ignore_errors=True)
-                except Exception as e:
-                    logger.warn(f"对账清理 {child} 失败：{str(e)}")
-
 
     # region 批次清单:批次级识别(候选作品投票 + TMDB 季集结构 + 规则/LLM 映射 + 确定性校验)
 
@@ -2673,7 +2625,7 @@ class CloudLinkMonitor(_PluginBase):
         for rel in rels:
             full = str(batch_root) if batch_root.is_file() else f"{str(batch_root).rstrip('/')}/{rel}"
             if any(x in full for x in ("/@Recycle/", "/#recycle/", "/.", "/@eaDir")) \
-                    or self.__match_any(patterns, full):
+                    or self.__match_any(patterns, Path(full).name):
                 continue
             hit = False
             for w in words:
@@ -3964,92 +3916,6 @@ class CloudLinkMonitor(_PluginBase):
 
     # endregion
 
-    def __clean_leftover_dirs(self):
-        """
-        整理残留清理:监控目录下一级子目录内已无待整理正片/字幕(剩余仅特典、附加、音乐、扫图等),
-        且 30 分钟内无变动时,按策略隔离或删除整个目录。仅对移动模式的监控目录生效(复制/链接模式源文件是种子,不动);
-        存在整理失败记录的目录保守不动。
-        """
-        policy = (self._leftover_policy or "off").lower()
-        if policy not in ("quarantine", "delete"):
-            return
-        media_exts = [str(e).lower() for e in settings.RMT_MEDIAEXT]
-        sub_exts = [str(e).lower() for e in settings.RMT_SUBEXT]
-        keywords = self.__exclude_patterns()
-        for mon_path in list(self._dirconf.keys()):
-            if self._dirconf.get(mon_path) is None:
-                continue
-            transfer_type = self._transferconf.get(mon_path) or self._transfer_type
-            if transfer_type not in ("move", "rclone_move"):
-                continue
-            root = Path(mon_path)
-            if not root.exists():
-                continue
-            leftover_dir = Path(self._leftover_dir) if self._leftover_dir else root.parent / "整理残留"
-            for child in root.iterdir():
-                try:
-                    if not child.is_dir() or child.name.startswith("."):
-                        continue
-                    if str(child) == str(leftover_dir):
-                        continue
-                    files = [f for f in child.rglob("*") if f.is_file()]
-                    if not files:
-                        continue
-                    newest = max(f.stat().st_mtime for f in files)
-                    if time.time() - newest < 1800:
-                        continue
-                    if ((self._manifests or {}).get(str(child)) or {}).get("status") == "retry" \
-                            or str(child) in (self._recheck_pending or ()):
-                        # 挂起中的批次还在等作品判定(认不出/分不清/TMDB 故障),或清单还没定(稳定窗口内、排着复查):不是残留
-                        continue
-                    pending, failed = [], []
-                    for f in files:
-                        suffix = f.suffix.lower()
-                        if suffix not in media_exts and suffix not in sub_exts:
-                            continue
-                        if any(x in str(f) for x in ("/@Recycle/", "/#recycle/", "/.", "/@eaDir")):
-                            # 回收站/隐藏文件永远不会被整理(与 __handle_file 一致),不挡残留清理
-                            continue
-                        his = self.transferhis.get_by_src(str(f))
-                        if his:
-                            if his.status:
-                                continue
-                            failed.append(f)
-                            continue
-                        if self.__match_any(keywords, str(f)):
-                            continue
-                        mf = (self._manifests or {}).get(str(child))
-                        # 旧版规则建立的全标记清单不可信(可能把 The Menu 这类电影当特典),按文件名判定
-                        entry = self.__manifest_entry(mf, child, f) \
-                            if mf and mf.get("status") == "ok" and not self.__stale_marker_manifest(mf) else None
-                        if entry:
-                            if entry.get("c") in ("extra", "other"):
-                                continue
-                            pending.append(f)
-                            continue
-                        # 没有当前清单(建立失败/旧版清单):只有确定是特典的(特典目录、文件名硬标记)才算残留;
-                        # 特典词可能是片名的(软标记)宁可留着,不把电影当残留清走
-                        if self.__lexical_extra(f, mon_path):
-                            continue
-                        pending.append(f)
-                    if failed:
-                        logger.info(f"残留清理:{child.name} 含 {len(failed)} 个整理失败文件,保守不动")
-                        continue
-                    if pending:
-                        continue
-                    if policy == "delete":
-                        logger.warn(f"残留清理:删除 {child}(剩余 {len(files)} 个特典/附加/杂项文件)")
-                        shutil.rmtree(child, ignore_errors=True)
-                    else:
-                        leftover_dir.mkdir(parents=True, exist_ok=True)
-                        dest = leftover_dir / child.name
-                        if dest.exists():
-                            dest = leftover_dir / f"{child.name}_{int(time.time())}"
-                        logger.warn(f"残留清理:隔离 {child} -> {dest}(剩余 {len(files)} 个特典/附加/杂项文件)")
-                        shutil.move(str(child), str(dest))
-                except Exception as e:
-                    logger.warn(f"残留清理 {child} 失败:{str(e)}")
-
     def event_handler(self, event, mon_path: str, text: str, event_path: str):
         """
         处理文件变化
@@ -4105,10 +3971,10 @@ class CloudLinkMonitor(_PluginBase):
                     logger.debug(f"{event_path} 是回收站或隐藏的文件")
                     return
 
-                # 命中过滤关键字不处理（内置垃圾模式 + 用户配置合并生效）
+                # 文件名过滤不继承父目录中的广告前缀；MP 全局整理屏蔽词仍匹配原路径。
                 for keyword in self.__exclude_patterns():
                     try:
-                        if keyword and re.findall(keyword, event_path):
+                        if keyword and re.findall(keyword, file_path.name):
                             logger.info(f"{event_path} 命中过滤关键字 {keyword}，不处理")
                             return
                     except Exception:
@@ -4586,7 +4452,7 @@ class CloudLinkMonitor(_PluginBase):
 
     def __after_transfer(self, file_path: Path, mon_path: str, file_meta, mediainfo, transferinfo: TransferInfo,
                          transfer_type: str, is_subtitle: bool, pre_item, entry, manifest):
-        """整理成功后的后续步骤:刮削、入库消息汇总、事件、软连接/strm、Emby 重探/剧集组同步、移动模式清空目录"""
+        """整理成功后的后续步骤:刮削、入库消息汇总、事件、软连接/strm、Emby 重探/剧集组同步。"""
         # V3 会把无集数的特典/附加文件判为"跳过正片集数整理":
         # success=True 但无 target_item/target_diritem,
         # 后续刮削/通知/软连接/strm 均无目标可用,记录历史后直接结束
@@ -4698,20 +4564,6 @@ class CloudLinkMonitor(_PluginBase):
         if entry and manifest.get("sync_emby") and not is_subtitle:
             media = manifest.get("media") or {}
             self.__emby_sync_group(media.get("tmdbid"), media.get("episode_group"), media.get("title") or "")
-
-        # 移动模式删除空目录（必须确认媒体/字幕/音轨文件都已清空，防止误删未整理的字幕）
-        if transfer_type == "move":
-            for file_dir in file_path.parents:
-                if len(str(file_dir)) <= len(str(Path(mon_path))):
-                    # 重要，删除到监控目录为止
-                    break
-                files = SystemUtils.list_files(
-                    file_dir,
-                    settings.RMT_MEDIAEXT + settings.RMT_SUBEXT
-                    + getattr(settings, "RMT_AUDIOEXT", []) + settings.DOWNLOAD_TMPEXT)
-                if not files:
-                    logger.warn(f"移动模式，删除空目录：{file_dir}")
-                    shutil.rmtree(file_dir, ignore_errors=True)
 
     @staticmethod
     def __subscribe_of(his) -> Optional[dict]:
@@ -5394,7 +5246,7 @@ class CloudLinkMonitor(_PluginBase):
                                         'component': 'VTextarea',
                                         'props': {
                                             'model': 'exclude_keywords',
-                                            'label': '排除关键词',
+                                            'label': '文件名排除关键词（不含目录）',
                                             'rows': 2,
                                             'placeholder': '每一行一个关键词'
                                         }
@@ -5451,7 +5303,8 @@ class CloudLinkMonitor(_PluginBase):
                                         'component': 'VSwitch',
                                         'props': {
                                             'model': 'junk_clean',
-                                            'label': '对账时清理垃圾目录',
+                                            'label': '对账时清理垃圾目录（暂不执行）',
+                                            'disabled': True,
                                         }
                                     }
                                 ]
@@ -5467,7 +5320,8 @@ class CloudLinkMonitor(_PluginBase):
                                         'component': 'VTextField',
                                         'props': {
                                             'model': 'junk_exts',
-                                            'label': '垃圾文件扩展名',
+                                            'label': '垃圾文件扩展名（暂不执行）',
+                                            'disabled': True,
                                             'placeholder': '.url,.html,.htm,.txt'
                                         }
                                     }
@@ -5499,7 +5353,8 @@ class CloudLinkMonitor(_PluginBase):
                                         'component': 'VSelect',
                                         'props': {
                                             'model': 'leftover_policy',
-                                            'label': '整理残留处理',
+                                            'label': '整理残留处理（暂不执行）',
+                                            'disabled': True,
                                             'items': [
                                                 {'title': '不处理', 'value': 'off'},
                                                 {'title': '隔离到残留目录', 'value': 'quarantine'},
@@ -5517,7 +5372,8 @@ class CloudLinkMonitor(_PluginBase):
                                         'component': 'VTextField',
                                         'props': {
                                             'model': 'leftover_dir',
-                                            'label': '残留隔离目录',
+                                            'label': '残留隔离目录（暂不执行）',
+                                            'disabled': True,
                                             'placeholder': '留空=监控目录同级的 整理残留'
                                         }
                                     }
