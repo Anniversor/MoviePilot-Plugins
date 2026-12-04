@@ -2,6 +2,8 @@ import base64
 import importlib
 import importlib.util
 import json
+import os
+import socket
 import sys
 import threading
 import time
@@ -13,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 PLUGIN = Path(__file__).parents[1] / 'plugins.v3/seedhubindexer/__init__.py'
@@ -92,6 +94,22 @@ class SolverHTTP(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class PlainHTTP(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        cast(Any, self.server).seen.append((self.path, self.headers.get('Cookie'), self.headers.get('User-Agent')))
+        self.send_response(302)
+        self.send_header('Location', '/elsewhere')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+
+class LoopbackV6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 class SeedHubTransport(unittest.TestCase):
     def setUp(self):
         self.server = SolverServer(('127.0.0.1', 0), SolverHTTP)
@@ -116,6 +134,519 @@ class SeedHubTransport(unittest.TestCase):
 
     def request(self, url=TARGET, **kwargs):
         return self.plugin._SeedHubIndexer__request(url, retries=0, **kwargs)
+
+    def plain_site(self, kind=ThreadingHTTPServer, host='127.0.0.1'):
+        try:
+            server = kind((host, 0), PlainHTTP)
+        except OSError:
+            self.skipTest(f'{host} is not available here')
+        setattr(server, 'seen', [])
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_plain_clearance_read_ignores_proxy_settings_and_follows_no_redirect(self):
+        server = self.plain_site()
+        self.enterContext(patch.dict(os.environ, {name: 'http://127.0.0.1:9' for name in ('HTTP_PROXY', 'http_proxy')}))
+        response = self.module._ipv4_get(f'http://127.0.0.1:{server.server_port}/page', {'User-Agent': 'Agent/1'},
+                                         {'cf_clearance': 'token-1'}, 2)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(getattr(server, 'seen'), [('/page', 'cf_clearance=token-1', 'Agent/1')])
+
+    def test_plain_clearance_read_never_leaves_over_ipv6(self):
+        server = self.plain_site(LoopbackV6, '::1')
+        with self.assertRaises(self.module.requests.ConnectionError):
+            self.module._ipv4_get(f'http://[::1]:{server.server_port}/page', {'User-Agent': 'Agent/1'},
+                                  {'cf_clearance': 'token-1'}, 2)
+        self.assertEqual(getattr(server, 'seen'), [])
+
+    def clearance_solver(self, body='<title>SeedHub</title>', value='token-1', domain='.sidhub.cc'):
+        self.server.response = lambda data: {'status': 'ok', 'solution': {
+            'status': 200, 'url': data['url'], 'response': body, 'userAgent': 'Mozilla/5.0 Test Chrome/152',
+            'cookies': [{'name': 'cf_clearance', 'value': value, 'domain': domain},
+                        {'name': 'cf_clearance', 'value': 'foreign', 'domain': '.example.com'},
+                        {'name': '_ga', 'value': 'tracking', 'domain': '.sidhub.cc'}]}}
+
+    def fast_pages(self, first, *rest, paced=False):
+        if not paced:
+            for name, value in (('SPACING_SECONDS', 0), ('RATE', 1e6), ('SOLVE_COST', 0)):
+                setattr(self.module, f'_CLEARANCE_{name}', value)
+        fast = Mock(side_effect=[first, *rest]) if rest else Mock(side_effect=first if callable(first) else None,
+                                                                  return_value=first)
+        setattr(self.module, '_ipv4_get', fast)
+        return fast
+
+    @staticmethod
+    def page(text='<title>Detail</title>', status=200, **headers):
+        return SimpleNamespace(status_code=status, headers=headers, text=text)
+
+    def fake_clock(self):
+        clock = SimpleNamespace(now=1000.0)
+        clock.monotonic = lambda: clock.now
+        clock.sleep = lambda seconds: setattr(clock, 'now', clock.now + seconds)
+        setattr(self.module, 'time', clock)
+        setattr(self.module, '_PACER', getattr(self.module, '_Pacer')())
+        return clock
+
+    def test_rate_limited_clearance_cools_down_without_launching_a_browser(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        self.request()
+        limited = self.page('slow down', 429, **{'cf-mitigated': 'challenge'})
+        fast = self.fast_pages(limited, self.page())
+        self.assertIsNone(self.request('https://sidhub.cc/link_start/?seed_id=1'))
+        self.assertIsNone(self.request('https://sidhub.cc/link_start/?seed_id=2'))
+        self.assertEqual((fast.call_count, len(self.server.calls)), (1, 1))
+        clock.now += getattr(self.module, '_CLEARANCE_COOLDOWN_SECONDS')
+        self.assertEqual(self.request('https://sidhub.cc/link_start/?seed_id=2').text, '<title>Detail</title>')
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_clearance_reads_are_paced_under_the_site_rate_limit(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        self.request()
+        starts = []
+        setattr(self.module, '_ipv4_get', lambda *_: starts.append(clock.now) or self.page())
+        began = clock.now
+        for seed in range(12):
+            self.assertIsNotNone(self.request(f'https://sidhub.cc/link_start/?seed_id={seed}'))
+        # Observed limit: about 7 pages at once, then about one per second; the browser's own loads count too.
+        self.assertLessEqual(len([s for s in starts if s < began + 1]), 2, starts)
+        self.assertGreaterEqual(min(later - earlier for earlier, later in zip(starts, starts[1:])), .249, starts)
+        self.assertTrue(all(len([s for s in starts if at <= s < at + 5]) <= 5 for at in starts), starts)
+        self.assertTrue(11 <= starts[-1] - began <= 14, starts)
+
+    def test_clearance_read_gives_up_rather_than_wait_past_its_deadline(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        self.request()
+        fast = self.fast_pages(self.page(), paced=True)
+        for seed in range(6):
+            self.request(f'https://sidhub.cc/link_start/?seed_id={seed}')
+        served, began = fast.call_count, clock.now
+        self.assertIsNone(self.request('https://sidhub.cc/link_start/?seed_id=9', deadline=clock.now + .3))
+        self.assertEqual((fast.call_count, clock.now), (served, began))
+
+    def test_plain_read_does_not_outlive_its_deadline_after_waiting_for_the_rate_limit(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        self.request()
+        fast = self.fast_pages(self.page(), paced=True)
+        for seed in range(4):
+            self.request(f'https://sidhub.cc/link_start/?seed_id={seed}')
+        began = clock.now
+        self.request('https://sidhub.cc/link_start/?seed_id=9', deadline=began + 1.4)
+        self.assertGreater(clock.now, began)  # it did wait for its turn
+        self.assertLessEqual(fast.call_args.args[3], began + 1.4 - clock.now + 1e-6)
+
+    def test_rate_limit_wait_below_the_clock_resolution_does_not_spin(self):
+        self.fake_clock()
+        setattr(self.module, '_CLEARANCE_RATE', 1.5)
+        pacer, finished = getattr(self.module, '_Pacer')(), threading.Event()
+        threading.Thread(target=lambda: [pacer.acquire(None) for _ in range(12)] and finished.set(), daemon=True).start()
+        self.assertTrue(finished.wait(2))
+
+    def site_pages(self, works: dict[str, list[int]], paced=False):
+        """Solver serves the list page (and a clearance); plain reads serve details and relay pages."""
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.plugin._enabled = True
+        self.plugin.save_data = Mock()
+        listing = ''.join(f'<a href="/movies/{mid}/">Work {mid}</a>' for mid in works)
+        self.clearance_solver(listing)
+
+        def fast(url, *_):
+            if '/s/' in url:
+                return self.page(listing)
+            if '/movies/' in url:
+                seeds = works[url.rstrip('/').rsplit('/', 1)[1]]
+                return self.page('<ul class="seeds">' + ''.join(
+                    f'<li><a href="/link_start/?seed_id={seed}" title="Seed {seed}">x</a></li>' for seed in seeds) + '</ul>')
+            return self.page('<script>const data = "%s"</script>' % base64.b64encode(
+                self.magnet(url.rsplit('=', 1)[1]).encode()).decode())
+
+        return self.fast_pages(fast, paced=paced)
+
+    @staticmethod
+    def magnet(seed):
+        return f'magnet:?xt=urn:btih:{int(seed):040x}'
+
+    def search(self):
+        return self.plugin.search_torrents(site={'id': 8, 'domain': 'sidhub.cc'}, keyword='test')
+
+    def test_search_with_working_clearance_returns_every_seed_after_one_browser_launch(self):
+        self.site_pages({'11': [1, 2, 3]})
+        self.assertEqual(sorted(row.enclosure for row in self.search()), [self.magnet(seed) for seed in (1, 2, 3)])
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_fast_search_returns_within_its_time_budget_and_later_searches_add_to_it(self):
+        clock = self.fake_clock()
+        fast = self.site_pages({'11': list(range(1, 21))}, paced=True)
+        began = clock.now
+        first = {row.enclosure for row in self.search()}
+        self.assertLessEqual(clock.now - began, getattr(self.module, '_CLEARANCE_RESOLVE_SECONDS') + 2)
+        self.assertTrue(4 <= len(first) < 20, len(first))
+        requested = fast.call_count
+        second = {row.enclosure for row in self.search()}
+        self.assertTrue(first < second, (len(first), len(second)))
+        # Cached magnets are not requested again: one list page, one detail page, then only new seeds.
+        self.assertEqual(fast.call_count - requested, 2 + len(second - first))
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_fast_search_moves_on_to_the_next_work_while_time_remains(self):
+        self.site_pages({'11': [1], '12': [2]})
+        self.assertEqual(sorted(row.enclosure for row in self.search()), [self.magnet(1), self.magnet(2)])
+
+    def test_seed_listed_under_two_works_is_returned_once(self):
+        self.site_pages({'11': [1, 2], '12': [1, 3]})
+        self.assertEqual(sorted(row.enclosure for row in self.search()), [self.magnet(seed) for seed in (1, 2, 3)])
+
+    def test_fast_search_with_a_result_does_not_wait_out_a_later_work_whose_links_are_dead(self):
+        clock = self.fake_clock()
+        fast = self.site_pages({'11': [1], '12': list(range(2, 26))}, paced=True)
+        pages = fast.side_effect
+        fast.side_effect = lambda url, *rest: (
+            self.page('<p>link removed</p>') if 'seed_id=' in url and not url.endswith('=1') else pages(url, *rest))
+        began = clock.now
+        self.assertEqual([row.enclosure for row in self.search()], [self.magnet(1)])
+        self.assertLessEqual(clock.now - began, getattr(self.module, '_CLEARANCE_RESOLVE_SECONDS') + 2)
+
+    def test_fast_search_with_a_result_stops_when_its_clearance_is_lost_inside_a_later_work(self):
+        fast = self.site_pages({'11': [1], '12': [2, 3, 4]})
+        pages, first = fast.side_effect, self.server.response
+        fast.side_effect = lambda url, *rest: (
+            pages(url, *rest) if '/s/' in url or url.endswith(('/movies/11/', '=1')) else self.page('blocked', 403))
+
+        def solver(data):
+            answer = first(data)
+            if '/movies/12/' in data['url']:
+                answer['solution']['response'] = pages(data['url']).text
+            return answer
+
+        self.server.response = solver
+        self.assertEqual([row.enclosure for row in self.search()], [self.magnet(1)])
+        self.assertEqual([data['url'].split('sidhub.cc')[1] for _path, data in self.server.calls],
+                         ['/s/test/', '/movies/12/', '/link_start/?seed_id=2'])
+
+    def test_fast_search_that_loses_its_clearance_returns_what_it_has(self):
+        fast = self.site_pages({'11': list(range(1, 11))})
+        pages = fast.side_effect
+        fast.side_effect = lambda url, *rest: (
+            self.page('blocked', 403) if 'seed_id=' in url and int(url.rsplit('=', 1)[1]) > 1 else pages(url, *rest))
+        self.assertEqual([row.enclosure for row in self.search()], [self.magnet(1)])
+        self.assertLessEqual(len(self.server.calls), 3)
+
+    def test_fast_search_that_loses_its_clearance_empty_handed_keeps_to_the_page_by_page_limit(self):
+        fast = self.site_pages({'11': list(range(1, 11))})
+        pages = fast.side_effect
+        fast.side_effect = lambda url, *rest: self.page('blocked', 403) if 'seed_id=' in url else pages(url, *rest)
+        self.assertEqual(self.search(), [])
+        self.assertEqual(len(self.server.calls), 1 + getattr(self.module, '_SOLVER_RESOLVE_LIMIT'))
+
+    def test_fast_search_does_not_open_another_work_after_losing_its_clearance(self):
+        fast = self.site_pages({'11': [1, 2, 3], '12': [4, 5, 6]})
+        pages = fast.side_effect
+        fast.side_effect = lambda url, *rest: (
+            self.page('blocked', 403) if 'seed_id=' in url and int(url.rsplit('=', 1)[1]) > 1 else pages(url, *rest))
+        self.assertEqual([row.enclosure for row in self.search()], [self.magnet(1)])
+        self.assertNotIn('https://sidhub.cc/movies/12/', [data['url'] for _path, data in self.server.calls])
+        self.assertNotIn('https://sidhub.cc/movies/12/', [call.args[0] for call in fast.call_args_list])
+
+    def test_fast_search_does_not_open_another_work_once_its_time_budget_is_spent(self):
+        clock = self.fake_clock()
+        fast = self.site_pages({'11': list(range(1, 21)), '12': [30]}, paced=True)
+        began = clock.now
+        rows = self.search()
+        self.assertTrue(rows)
+        self.assertNotIn('https://sidhub.cc/movies/12/', [call.args[0] for call in fast.call_args_list])
+        self.assertLessEqual(clock.now - began, getattr(self.module, '_CLEARANCE_RESOLVE_SECONDS') + 1)
+
+    def test_clearance_stays_with_the_origin_and_solver_it_was_issued_for(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        fast = self.fast_pages(self.page('', 302, Location='https://example.com/next'), self.page())
+        self.request()
+        self.assertIsNone(self.request('https://sidhub.cc/movies/1/'))  # cross-origin redirect is not followed
+        self.plugin.init_plugin({'domain': 'https://seedog.cc', 'flaresolverr_url': self.url})
+        self.request('https://seedog.cc/s/test/')
+        self.plugin.init_plugin({'domain': 'https://sidhub.cc'})
+        self.request('https://sidhub.cc/movies/2/')
+        self.assertEqual([call.args[0] for call in fast.call_args_list], ['https://sidhub.cc/movies/1/'])
+
+    def test_malformed_solver_cookie_or_agent_is_not_kept(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        fast = self.fast_pages(self.page())
+        for value, agent in (('a\r\nX-Injected: 1', 'Mozilla/5.0'), ('token', 'Mozilla\r\nX-Injected: 1'), ('', 'Mozilla/5.0')):
+            self.server.response = lambda data, value=value, agent=agent: {'status': 'ok', 'solution': {
+                'status': 200, 'url': data['url'], 'response': '<title>SeedHub</title>', 'userAgent': agent,
+                'cookies': [{'name': 'cf_clearance', 'value': value, 'domain': '.sidhub.cc'}]}}
+            self.request()
+        self.assertEqual(fast.call_count, 0)
+
+    def test_solver_clearance_is_reused_for_later_pages_without_another_browser(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        fast = self.fast_pages(self.page())
+        self.request()
+        response = self.request('https://sidhub.cc/movies/11/')
+        self.assertEqual(response.text, '<title>Detail</title>')
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertEqual(self.direct.call_count, 1)
+        url, headers, cookies, _timeout = fast.call_args.args
+        self.assertEqual((url, headers['User-Agent'], cookies),
+                         ('https://sidhub.cc/movies/11/', 'Mozilla/5.0 Test Chrome/152', {'cf_clearance': 'token-1'}))
+
+    def test_concurrent_requests_with_an_expired_clearance_share_one_browser_launch(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        challenged, both_challenged = [], threading.Event()
+
+        def fast(url, _headers, cookies, _timeout):
+            if cookies['cf_clearance'] == 'token-2' or not expired:
+                return self.page(url)
+            challenged.append(url)
+            if len(challenged) == 2:
+                both_challenged.set()
+            return self.page('blocked', 403)
+
+        expired = False
+        self.fast_pages(fast)
+        self.request()
+        self.request('https://sidhub.cc/movies/1/')  # token-1 worked once from this address
+        expired = True
+
+        def refresh(data):
+            both_challenged.wait(2)
+            return {'status': 'ok', 'solution': {
+                'status': 200, 'url': data['url'], 'response': data['url'], 'userAgent': 'Mozilla/5.0 Test',
+                'cookies': [{'name': 'cf_clearance', 'value': 'token-2', 'domain': 'sidhub.cc'}]}}
+
+        self.server.response = refresh
+        urls = ['https://sidhub.cc/movies/2/', 'https://sidhub.cc/movies/3/']
+        results = {}
+        workers = [threading.Thread(target=lambda u=u: results.update({u: self.request(u, deadline=time.monotonic() + 3)}))
+                   for u in urls]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(4)
+        self.assertEqual({u: r.text for u, r in results.items()}, {u: u for u in urls})
+        self.assertEqual(len(self.server.calls), 2)
+
+    def test_clearance_that_never_works_from_this_address_falls_back_to_the_solver(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        fast = self.fast_pages(self.page('blocked', 403))
+        self.request()
+        for index in (2, 3):
+            self.assertEqual(self.request(f'https://sidhub.cc/movies/{index}/').text, '<title>SeedHub</title>')
+        self.assertEqual(fast.call_count, 1)
+        self.assertEqual(len(self.server.calls), 3)
+
+    def test_clearance_path_that_never_connects_falls_back_to_the_solver(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        fast = Mock(side_effect=self.module.requests.ConnectionError('no IPv4 route'))
+        setattr(self.module, '_ipv4_get', fast)
+        self.request()
+        for index in (2, 3):
+            self.assertEqual(self.request(f'https://sidhub.cc/movies/{index}/').text, '<title>SeedHub</title>')
+        self.assertEqual(fast.call_count, 1)
+
+    def test_unaccepted_clearance_is_tried_again_after_the_retry_window(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        fast = self.fast_pages(self.page('blocked', 403), self.page(), self.page())
+        for index in range(3):
+            self.request(f'https://sidhub.cc/movies/{index}/')
+        self.assertEqual(fast.call_count, 1)
+        clock.now += getattr(self.module, '_CLEARANCE_RETRY_SECONDS')
+        self.request('https://sidhub.cc/movies/4/')
+        solved = len(self.server.calls)
+        self.assertEqual(self.request('https://sidhub.cc/movies/5/').text, '<title>Detail</title>')
+        self.assertEqual((fast.call_count >= 2, len(self.server.calls)), (True, solved))
+
+    def test_page_by_page_solves_do_not_announce_plain_reads_while_they_are_suspended(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        self.fast_pages(self.page('blocked', 403))
+        for index in range(4):
+            self.request(f'https://sidhub.cc/movies/{index}/')
+        announced = [call for call in self.module.logger.info.call_args_list if '后续页面直读' in str(call)]
+        self.assertEqual(len(announced), 1)
+
+    def solves_side_by_side(self, solution, site='https://sidhub.cc'):
+        """Two requests at once; the peak number of solver calls in flight together."""
+        lock, together, flight = threading.Lock(), threading.Event(), SimpleNamespace(now=0, peak=0)
+
+        def respond(data):
+            with lock:
+                flight.now += 1
+                flight.peak = max(flight.peak, flight.now)
+                if flight.now == 2:
+                    together.set()
+            together.wait(1)
+            with lock:
+                flight.now -= 1
+            return {'status': 'ok', 'solution': {'status': 200, 'url': data['url'], 'response': '<title>SeedHub</title>',
+                                                 **solution}}
+
+        self.server.response = respond
+        workers = [threading.Thread(target=self.request, args=(f'{site}/movies/{index}/',),
+                                    kwargs={'deadline': time.monotonic() + 5}) for index in (8, 9)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(6)
+        return flight.peak
+
+    def test_page_by_page_solves_run_side_by_side_while_plain_reads_are_suspended(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        self.fast_pages(self.page('blocked', 403))
+        self.request()
+        self.request('https://sidhub.cc/movies/1/')  # refused from here: plain reads are now suspended
+        self.assertEqual(self.solves_side_by_side({
+            'userAgent': 'Mozilla/5.0', 'cookies': [{'name': 'cf_clearance', 'value': 'token-2', 'domain': 'sidhub.cc'}]}), 2)
+
+    def test_page_by_page_solves_run_side_by_side_when_the_solver_hands_out_no_clearance(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.request()
+        self.assertEqual(self.solves_side_by_side({}), 2)
+
+    def test_clearance_for_a_former_domain_does_not_queue_page_by_page_solves_for_the_new_one(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        self.fast_pages(self.page())
+        self.request()
+        self.plugin.init_plugin({'domain': 'https://seedog.cc', 'flaresolverr_url': self.url})
+        self.server.response = lambda data: {'status': 'ok', 'solution': {
+            'status': 200, 'url': data['url'], 'response': '<title>SeedHub</title>'}}
+        self.request('https://seedog.cc/s/test/')
+        self.assertEqual(self.solves_side_by_side({}, 'https://seedog.cc'), 2)
+
+    def test_plain_path_that_times_out_within_a_search_stage_falls_back_to_the_solver(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url, 'timeout': 30})
+        self.clearance_solver()
+        fast = Mock(side_effect=self.module.requests.ConnectTimeout('no answer'))
+        setattr(self.module, '_ipv4_get', fast)
+        self.request()
+        for index in (1, 2):  # an 18-second stage is a real verdict even though the configured timeout is longer
+            self.assertEqual(self.request(f'https://sidhub.cc/movies/{index}/', deadline=clock.now + 18).text,
+                             '<title>SeedHub</title>')
+        self.assertEqual(fast.call_count, 1)
+
+    def test_first_success_is_not_undone_by_a_concurrent_failure_of_the_same_clearance(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        failing, succeeded = threading.Event(), threading.Event()
+
+        def fast(url, *_):
+            if url.endswith('/slow/'):
+                failing.set()
+                succeeded.wait(2)
+                raise self.module.requests.ConnectionError('reset')
+            return self.page()
+
+        fast = self.fast_pages(fast)
+        self.request()
+        slow = threading.Thread(target=self.request, args=('https://sidhub.cc/slow/',))
+        slow.start()
+        failing.wait(2)
+        self.request('https://sidhub.cc/movies/1/')
+        succeeded.set()
+        slow.join(4)
+        served = fast.call_count
+        self.assertEqual(self.request('https://sidhub.cc/movies/2/').text, '<title>Detail</title>')
+        self.assertEqual(fast.call_count, served + 1)
+
+    def test_first_plain_read_cut_short_by_the_search_deadline_does_not_condemn_the_clearance(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        fast = self.fast_pages(self.module.requests.Timeout('read timed out'), self.page())
+        self.request()
+        self.assertIsNone(self.request('https://sidhub.cc/movies/1/', deadline=clock.now + .1))
+        self.assertEqual(self.request('https://sidhub.cc/movies/1/').text, '<title>Detail</title>')
+        self.assertEqual((fast.call_count, len(self.server.calls)), (2, 1))
+
+    def test_plain_read_cut_short_while_its_body_arrives_does_not_condemn_the_clearance(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        fast = self.fast_pages(self.module.requests.ConnectionError('Read timed out.'), self.page())
+        self.request()
+        self.assertIsNone(self.request('https://sidhub.cc/movies/1/', deadline=clock.now + .4))
+        self.assertEqual(self.request('https://sidhub.cc/movies/1/').text, '<title>Detail</title>')
+        self.assertEqual((fast.call_count, len(self.server.calls)), (2, 1))
+
+    def test_shortest_configured_timeout_still_gets_a_verdict_on_the_plain_path(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url, 'timeout': 3})
+        self.clearance_solver()
+        fast = Mock(side_effect=self.module.requests.ConnectTimeout('no answer'))
+        setattr(self.module, '_ipv4_get', fast)
+        self.request()
+        for index in (1, 2):
+            self.assertEqual(self.request(f'https://sidhub.cc/movies/{index}/', deadline=clock.now + 18).text,
+                             '<title>SeedHub</title>')
+        self.assertEqual(fast.call_count, 1)
+
+    def test_any_answer_from_the_site_shows_the_plain_path_is_alive(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        down = self.module.requests.ConnectionError('reset')
+        fast = self.fast_pages(self.page(), down, down, self.page('gone', 404), down, down, self.page())
+        self.request()
+        for index in range(6):
+            self.request(f'https://sidhub.cc/movies/{index}/')
+        self.assertEqual(self.request('https://sidhub.cc/movies/7/').text, '<title>Detail</title>')
+        self.assertEqual((fast.call_count, len(self.server.calls)), (7, 1))
+
+    def test_rate_limit_answer_also_shows_the_plain_path_is_alive(self):
+        clock = self.fake_clock()
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        down = self.module.requests.ConnectionError('reset')
+        fast = self.fast_pages(self.page(), down, down, self.page('slow down', 429), down, self.page())
+        self.request()
+        for index in range(4):
+            self.request(f'https://sidhub.cc/movies/{index}/')
+        clock.now += getattr(self.module, '_CLEARANCE_COOLDOWN_SECONDS')
+        self.assertIsNone(self.request('https://sidhub.cc/movies/5/'))
+        self.assertEqual(self.request('https://sidhub.cc/movies/6/').text, '<title>Detail</title>')
+        self.assertEqual((fast.call_count, len(self.server.calls)), (6, 1))
+
+    def test_working_clearance_rides_out_a_network_blip_but_not_a_dead_path(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.clearance_solver()
+        down = self.module.requests.ConnectionError('network unreachable')
+        fast = self.fast_pages(self.page(), down, self.page(), down, down, down)
+        self.request()
+        self.request('https://sidhub.cc/movies/1/')
+        self.assertIsNone(self.request('https://sidhub.cc/movies/2/'))
+        self.assertEqual(self.request('https://sidhub.cc/movies/3/').text, '<title>Detail</title>')
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertEqual([self.request(f'https://sidhub.cc/movies/{index}/') for index in (4, 5)], [None, None])
+        self.assertEqual(len(self.server.calls), 1)
+        for index in (6, 7, 8):  # the path is gone: the solver takes over and plain reads stop
+            self.assertEqual(self.request(f'https://sidhub.cc/movies/{index}/').text, '<title>SeedHub</title>')
+        self.assertEqual(fast.call_count, 6)
+
+    def test_solver_page_is_still_returned_when_its_cookie_list_is_unusable(self):
+        self.plugin.init_plugin({'flaresolverr_url': self.url})
+        self.server.response = lambda data: {'status': 'ok', 'solution': {
+            'status': 200, 'url': data['url'], 'response': '<title>SeedHub</title>', 'userAgent': 'Mozilla/5.0',
+            'cookies': 5}}
+        self.assertEqual(self.request().text, '<title>SeedHub</title>')
 
     def test_403_falls_back_and_returns_real_solver_body(self):
         self.plugin.init_plugin({'flaresolverr_url': self.url, 'flaresolverr_timeout': 22})

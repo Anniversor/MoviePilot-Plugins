@@ -154,11 +154,12 @@
     "name": "SeedHub索引",
     "description": "将 SeedHub 接入内建搜索，可选 FlareSolverr 回退，缓存已解析磁力。",
     "labels": "搜索,站点",
-    "version": "1.3.2",
+    "version": "1.4.0",
     "icon": "https://sidhub.cc/favicon.ico",
     "author": "Anniversor",
     "level": 1,
     "history": {
+      "v1.4.0": "启用 FlareSolverr 时复用它取得的站点通行凭据：只在首次或凭据失效时启动一次浏览器，其余页面经 IPv4 直读并按站点限流节奏取磁力，搜索由约 45 秒降到数秒；直读不被接受时自动退回 1.3.2 的逐页求解。",
       "v1.3.2": "无状态 FlareSolverr 搜索分阶段限时，优先精确作品和有效缓存，冷搜拿到首条有效磁力即返回，硬上限 60 秒；未启用 FlareSolverr 时保持直连。",
       "v1.3.1": "修复 MoviePilot V3 分页搜索的站点选择：只在本轮已筛选的站点含 SeedHub 时发起搜索。",
       "v1.3.0": "可选 FlareSolverr 搜索传输回退：直连被拦时使用，限制并发、新解析数和整体耗时，保留现有磁力缓存；启用时保持已配置域名和站点不变。",
